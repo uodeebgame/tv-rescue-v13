@@ -35,6 +35,30 @@ jobs:
         continue-on-error: true
         run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
 
+      - name: Test summary
+        if: always()
+        run: |
+          python3 - <<'PYEOF' >> "$GITHUB_STEP_SUMMARY"
+          import glob, xml.etree.ElementTree as ET
+          total=fail=err=skip=0
+          rows=[]
+          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              r=ET.parse(f).getroot()
+              total+=int(r.get('tests',0)); fail+=int(r.get('failures',0))
+              err+=int(r.get('errors',0)); skip+=int(r.get('skipped',0))
+              for tc in r.iter('testcase'):
+                  if tc.find('failure') is not None or tc.find('error') is not None:
+                      rows.append(tc.get('classname','')+'.'+tc.get('name',''))
+          print('### Unit tests')
+          print(f'- tests: {total}')
+          print(f'- passed: {total-fail-err-skip}')
+          print(f'- failed: {fail}')
+          print(f'- errors: {err}')
+          print(f'- skipped: {skip}')
+          for x in rows[:40]:
+              print(f'- FAIL {x}')
+          PYEOF
+
       - name: Collect outputs
         if: always()
         run: |
