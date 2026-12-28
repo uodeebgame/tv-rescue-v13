@@ -103,7 +103,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w1280dp-h720dp-land")
+@Config(sdk = [35], qualifiers = "w1280dp-h720dp-land")
 class ExampleRobolectricTest {
 
     @get:Rule
