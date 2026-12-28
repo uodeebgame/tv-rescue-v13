@@ -39,12 +39,18 @@ jobs:
             -k "system-images;android-34;android-tv;x86" -d tv_1080p --force
           nohup emulator -avd tv -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -memory 2048 -partition-size 2048 > /tmp/emu.log 2>&1 &
-          adb wait-for-device
-          for i in $(seq 1 90); do
+          adb start-server
+          timeout 240 adb wait-for-device || echo "no device after 4 min"
+          for i in $(seq 1 60); do
             b=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
-            if [ "$b" = "1" ]; then echo "booted after ${i}0s"; break; fi
+            if [ "$b" = "1" ]; then echo "booted after $((i*10))s"; break; fi
             sleep 10
           done
+          echo "--- emulator log ---"; tail -40 /tmp/emu.log || true
+          echo "--- adb devices ---"; adb devices -l || true
+          if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; then
+            echo "emulator did not boot"; exit 1
+          fi
           adb shell wm size; adb shell wm density
 
       - name: Install and capture
