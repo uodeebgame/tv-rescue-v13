@@ -58,13 +58,13 @@ fun AccessibilityDisclosureScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 820.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -74,12 +74,12 @@ fun AccessibilityDisclosureScreen(
                     imageVector = Icons.Rounded.AccessibilityNew,
                     contentDescription = null,
                     tint = TvRescueColors.brassHighlight,
-                    modifier = Modifier.size(34.dp),
+                    modifier = Modifier.size(30.dp),
                 )
                 Column {
                     Text(
                         text = stringResource(R.string.a11y_disclosure_title),
-                        style = MaterialTheme.typography.headlineMedium,
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = TvRescueColors.text,
                     )
@@ -95,9 +95,9 @@ fun AccessibilityDisclosureScreen(
                 modifier = Modifier.fillMaxWidth(),
                 backgroundColor = TvRescueColors.panel,
                 accentBorder = TvRescueColors.brass.copy(alpha = 0.4f),
-                contentPadding = PaddingValues(18.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     DisclosureBullet(
                         icon = Icons.Rounded.CheckCircle,
                         tint = TvRescueColors.healthyMint,
@@ -177,7 +177,7 @@ private fun DisclosureBullet(
         )
         Text(
             text = text,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyMedium,
             color = TvRescueColors.text,
             modifier = Modifier.weight(1f),
         )

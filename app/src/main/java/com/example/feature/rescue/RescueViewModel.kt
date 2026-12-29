@@ -2,6 +2,7 @@ package com.example.feature.rescue
 
 import android.app.Activity
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -12,12 +13,15 @@ import androidx.lifecycle.viewModelScope
 import com.egyphs.tvrescue.R
 import com.example.data.local.LocalPreferencesRepository
 import com.example.data.local.db.BloatwareBackupEntity
+import com.example.data.system.AccessibilitySettingsLaunchOutcome
 import com.example.data.system.AndroidDeviceTelemetryAdapter
+import com.example.data.system.IntentLaunchResult
 import com.example.data.system.OwnCacheCleaner
 import com.example.data.system.RestartExecutionOutcome
 import com.example.data.system.SystemActionBridge
 import com.example.data.system.UsageAccessLaunchOutcome
 import com.example.domain.action.HeadroomAnalyzer
+import com.example.domain.action.ProtectedAppsPolicy
 import com.example.domain.model.ActionProvenance
 import com.example.domain.model.ActionState
 import com.example.domain.model.AnimationScaleOption
@@ -26,7 +30,9 @@ import com.example.domain.model.AppCandidate
 import com.example.domain.model.AppCategory
 import com.example.domain.model.AppFilter
 import com.example.domain.model.AppLocaleOption
+import com.example.domain.model.CapabilityMode
 import com.example.domain.model.CloseAppsQueueState
+import com.example.domain.model.ThermalStatusBand
 import com.example.domain.model.DeviceSnapshot
 import com.example.domain.model.HandoffType
 import com.example.domain.model.MaintenanceActionLogRecord
@@ -34,6 +40,8 @@ import com.example.domain.model.MaintenanceActionResult
 import com.example.domain.model.MaintenanceActionType
 import com.example.domain.model.PendingAccessibilityAction
 import com.example.domain.model.PressureBand
+import com.example.domain.model.QuickCleanAppDiagnostic
+import com.example.domain.model.QuickCleanAppOutcomeStatus
 import com.example.domain.model.RescueDelta
 import com.example.domain.model.RescueOutcomeType
 import com.example.domain.model.RescueProgressState
@@ -46,16 +54,20 @@ import com.example.domain.model.UserSymptom
 import com.example.service.ActionEngine
 import com.example.service.ActionExecutionOutcome
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.util.Locale
 import java.util.UUID
@@ -72,7 +84,13 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
     private val preferencesRepository = LocalPreferencesRepository(application)
     private val coordinator = MaintenanceModulesCoordinator(application, realAdapter)
 
-    var settleDelayMillis: Long = 5_000L
+    var settleDelayMillis: Long = 2_000L
+    var settleTimeoutMillis: Long = 8_000L
+    var settlePollIntervalMillis: Long = 250L
+    var perAppTimeoutMillis: Long = 8_000L
+    var queueTimeoutMillis: Long = 60_000L
+    internal var isSettingsProcessRunningForTest: (() -> Boolean)? = null
+    internal var quickCleanWarmUpExecutorForTest: (suspend (AppCandidate) -> Unit)? = null
 
     private val _uiState = MutableStateFlow(RescueUiState())
     val uiState: StateFlow<RescueUiState> = _uiState.asStateFlow()
@@ -80,9 +98,13 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
     private var rescueJob: Job? = null
     private var deepScanJob: Job? = null
     private var cacheCleanJob: Job? = null
+    private var quickCleanOutcomeDeferred: CompletableDeferred<ActionExecutionOutcome>? = null
     private var lastQueueAppPreSnapshot: DeviceSnapshot? = null
     private var latestBloatwareBackups: List<BloatwareBackupEntity> = emptyList()
     private var latestHasTweakBackup: Boolean = false
+
+    internal var isAccessibilityEnabledOverrideForTest: Boolean? = null
+    internal var quickCleanForceStopExecutorForTest: (suspend (AppCandidate) -> ActionExecutionOutcome)? = null
 
     init {
         ActionEngine.setOutcomeListener { outcome ->
@@ -176,40 +198,54 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshTelemetry() {
+        if (_uiState.value.isRescueRunning || _uiState.value.isRamCleaning) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
-            val protectedPkgs = _uiState.value.modules.protectedPackages
-            val (snapshot, perms, apps) = coroutineScope {
-                val snapDef = async { realAdapter.readSnapshot() }
-                val permsDef = async { realAdapter.readPermissionsStatus() }
-                val appsDef = async { realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs) }
-                Triple(snapDef.await(), permsDef.await(), appsDef.await())
-            }
-            val current = _uiState.value
-            val modulesState = coordinator.buildModulesState(
-                snapshot = snapshot,
-                apps = apps,
-                hasUsageStatsAccess = perms.hasUsageStatsAccess,
-                protectedPackages = protectedPkgs,
-                bloatwareBackups = latestBloatwareBackups,
-                hasTweakBackup = latestHasTweakBackup,
-                existingNetwork = current.modules.networkDiagnostics,
-                existingSaf = current.modules.safJunkSummary,
-            )
-            _uiState.update { state ->
-                val preservedSelection = state.selectedApp?.let { prev ->
-                    apps.find { it.packageName == prev.packageName }
-                } ?: apps.firstOrNull()
-                state.copy(
-                    snapshot = snapshot,
-                    permissionsStatus = perms,
-                    memoryPressure = HeadroomAnalyzer.analyzeMemory(snapshot),
-                    storagePressure = HeadroomAnalyzer.analyzeStorage(snapshot),
-                    candidateApps = apps,
-                    selectedApp = preservedSelection,
-                    modules = modulesState,
-                    isRefreshing = false,
-                )
+            try {
+                val protectedPkgs = _uiState.value.modules.protectedPackages
+                val (snapshot, perms, apps) = coroutineScope {
+                    val snapDef = async { runCatching { realAdapter.readSnapshot() }.getOrNull() }
+                    val permsDef = async { runCatching { realAdapter.readPermissionsStatus() }.getOrNull() }
+                    val appsDef = async {
+                        runCatching { realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs) }.getOrNull()
+                    }
+                    Triple(snapDef.await(), permsDef.await(), appsDef.await())
+                }
+                val current = _uiState.value
+                val safeSnapshot = snapshot ?: current.snapshot
+                val safePerms = perms ?: current.permissionsStatus
+                val safeApps = apps ?: current.candidateApps
+                val modulesState = runCatching {
+                    coordinator.buildModulesState(
+                        snapshot = safeSnapshot,
+                        apps = safeApps,
+                        hasUsageStatsAccess = safePerms.hasUsageStatsAccess,
+                        protectedPackages = protectedPkgs,
+                        bloatwareBackups = latestBloatwareBackups,
+                        hasTweakBackup = latestHasTweakBackup,
+                        existingNetwork = current.modules.networkDiagnostics,
+                        existingSaf = current.modules.safJunkSummary,
+                    )
+                }.getOrElse { current.modules }
+                _uiState.update { state ->
+                    val preservedSelection = state.selectedApp?.let { prev ->
+                        safeApps.find { it.packageName == prev.packageName }
+                    } ?: safeApps.firstOrNull()
+                    state.copy(
+                        snapshot = safeSnapshot,
+                        permissionsStatus = safePerms,
+                        memoryPressure = HeadroomAnalyzer.analyzeMemory(safeSnapshot),
+                        storagePressure = HeadroomAnalyzer.analyzeStorage(safeSnapshot),
+                        candidateApps = safeApps,
+                        selectedApp = preservedSelection,
+                        modules = modulesState,
+                        isRefreshing = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _uiState.update { it.copy(isRefreshing = false) }
             }
         }
     }
@@ -791,6 +827,9 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelRescue() {
         rescueJob?.cancel()
         cacheCleanJob?.cancel()
+        quickCleanOutcomeDeferred?.cancel()
+        quickCleanOutcomeDeferred = null
+        ActionEngine.cancelCurrentAction()
         _uiState.update {
             it.copy(
                 isRescueRunning = false,
@@ -798,8 +837,655 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
                 isCacheCleaning = false,
                 ramCleanProgress = null,
                 cacheCleanProgress = null,
+                quickCleanCurrentApp = null,
+                quickCleanRemainingCount = 0,
+                quickCleanTotalCount = 0,
             )
         }
+    }
+
+    fun setFeedbackNotice(@androidx.annotation.StringRes resId: Int, isError: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                feedbackMessageRes = resId,
+                feedbackText = UiText.Resource(resId),
+                feedbackIsError = isError,
+            )
+        }
+    }
+
+    /**
+     * Single-surface Home clean:
+     * 1. Requires the Accessibility helper; if off, stays on Home and highlights the 1-step prompt.
+     * 2. Freezes the "before" RAM snapshot synchronously at press time so the comparison never drifts.
+     * 3. Force-stops eligible non-protected background apps via App Info through ActionEngine,
+     *    showing live app name + remaining count progress and skipping any platform-limited app.
+     * 4. Waits briefly for memory to settle, re-measures "after" RAM, and displays frozen before -> after.
+     */
+    fun runQuickClean() {
+        if (_uiState.value.isRescueRunning || _uiState.value.isRamCleaning) return
+
+        val a11yEnabled = isAccessibilityEnabledOverrideForTest
+            ?: systemActionBridge.isAccessibilityServiceEnabled()
+        if (!a11yEnabled) {
+            _uiState.update { state ->
+                state.copy(
+                    permissionsStatus = state.permissionsStatus.copy(hasAccessibilityService = false),
+                    quickCleanA11yPromptActive = true,
+                    quickCleanCurrentApp = null,
+                    quickCleanRemainingCount = 0,
+                    quickCleanTotalCount = 0,
+                    feedbackMessageRes = null,
+                    feedbackText = null,
+                    feedbackIsError = false,
+                    liveAnnouncement = UiText.Resource(R.string.home_a11y_short_reason),
+                )
+            }
+            return
+        }
+
+        // Freeze the exact "before" snapshot synchronously at the moment Clean now is pressed.
+        val pressedBeforeSnapshot = _uiState.value.snapshot?.takeIf {
+            it.memoryAvailableBytes != null && (it.memoryTotalBytes ?: 0L) > 0L
+        }
+
+        rescueJob?.cancel()
+        cacheCleanJob?.cancel()
+        rescueJob = viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            var frozenBefore = pressedBeforeSnapshot
+            val stoppedPackages = mutableListOf<String>()
+            val alreadyStoppedPackages = mutableListOf<String>()
+            val skippedPackages = mutableListOf<String>()
+            val skippedDetails = mutableListOf<String>()
+            val appDiagnostics = mutableListOf<QuickCleanAppDiagnostic>()
+            var excludedDiagnostics: List<QuickCleanAppDiagnostic> = emptyList()
+            var total = 0
+            try {
+                frozenBefore = pressedBeforeSnapshot
+                    ?: runCatching { realAdapter.readSnapshot() }.getOrNull()
+                    ?: _uiState.value.snapshot
+                    ?: emptyDeviceSnapshot()
+
+                _uiState.update {
+                    it.copy(
+                        snapshot = frozenBefore,
+                        baselineSnapshot = frozenBefore,
+                        quickCleanBeforeSnapshot = frozenBefore,
+                        quickCleanA11yPromptActive = false,
+                        quickCleanCurrentApp = null,
+                        quickCleanRemainingCount = 0,
+                        quickCleanTotalCount = 0,
+                        quickCleanCandidateCount = 0,
+                        quickCleanStoppedCount = 0,
+                        quickCleanAlreadyStoppedCount = 0,
+                        quickCleanSkippedCount = 0,
+                        quickCleanSkippedDetails = emptyList(),
+                        quickCleanAppDiagnostics = emptyList(),
+                        quickCleanExcludedDiagnostics = emptyList(),
+                        memoryPressure = HeadroomAnalyzer.analyzeMemory(frozenBefore),
+                        storagePressure = HeadroomAnalyzer.analyzeStorage(frozenBefore),
+                        isRescueRunning = true,
+                        isRamCleaning = true,
+                        isCacheCleaning = false,
+                        ramCleanProgress = 0.05f,
+                        cacheCleanProgress = null,
+                        result = null,
+                        latestDelta = null,
+                        feedbackMessageRes = null,
+                        feedbackText = null,
+                        feedbackIsError = false,
+                        liveAnnouncement = UiText.Resource(R.string.home_cleaning),
+                    )
+                }
+                yield()
+
+                val protectedPkgs = _uiState.value.modules.protectedPackages
+                val homeLauncherPkg = runCatching { realAdapter.resolveDefaultHomePackage(ctx.packageManager) }.getOrNull()
+                val homeLauncherPkgs = runCatching { realAdapter.resolveHomeLauncherPackages(ctx.packageManager) }.getOrDefault(emptySet())
+                val resolvedSettingsPkgs = runCatching { realAdapter.resolveSettingsPackages(ctx.packageManager) }.getOrDefault(emptySet())
+                val enabledImes = runCatching {
+                    val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                    imm?.enabledInputMethodList?.mapNotNull { it.packageName }?.toSet().orEmpty()
+                }.getOrDefault(emptySet())
+
+                val discoveredApps = runCatching {
+                    realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs)
+                }.getOrElse { emptyList() }
+                val eligibleQueue = buildQuickCleanQueue(
+                    discoveredApps = discoveredApps,
+                    selfPackageName = ctx.packageName,
+                    homeLauncherPackage = homeLauncherPkg,
+                    enabledImePackages = enabledImes,
+                    userProtectedPackages = protectedPkgs,
+                    homeLauncherPackages = homeLauncherPkgs,
+                    resolvedSettingsPackages = resolvedSettingsPkgs,
+                )
+                excludedDiagnostics = buildExcludedDiagnostics(
+                    discoveredApps = discoveredApps,
+                    eligiblePackages = eligibleQueue.map { it.packageName }.toSet(),
+                    selfPackageName = ctx.packageName,
+                    homeLauncherPackage = homeLauncherPkg,
+                    enabledImePackages = enabledImes,
+                    userProtectedPackages = protectedPkgs,
+                    homeLauncherPackages = homeLauncherPkgs,
+                    resolvedSettingsPackages = resolvedSettingsPkgs,
+                )
+
+                if (eligibleQueue.isEmpty()) {
+                    val (perms, appsAfter, after) = coroutineScope {
+                        val permsDef = async { runCatching { realAdapter.readPermissionsStatus() }.getOrNull() }
+                        val appsDef = async {
+                            runCatching { realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs) }.getOrNull()
+                        }
+                        val snapDef = async { runCatching { realAdapter.readSnapshot() }.getOrNull() }
+                        Triple(
+                            permsDef.await() ?: _uiState.value.permissionsStatus,
+                            appsDef.await() ?: discoveredApps,
+                            snapDef.await() ?: frozenBefore,
+                        )
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            snapshot = after,
+                            permissionsStatus = perms,
+                            memoryPressure = HeadroomAnalyzer.analyzeMemory(after),
+                            storagePressure = HeadroomAnalyzer.analyzeStorage(after),
+                            candidateApps = appsAfter,
+                            selectedApp = state.selectedApp?.let { prev -> appsAfter.find { it.packageName == prev.packageName } } ?: appsAfter.firstOrNull(),
+                            isRescueRunning = false,
+                            isRamCleaning = false,
+                            ramCleanProgress = null,
+                            quickCleanCurrentApp = null,
+                            quickCleanRemainingCount = 0,
+                            quickCleanTotalCount = 0,
+                            quickCleanCandidateCount = 0,
+                            quickCleanStoppedCount = 0,
+                            quickCleanAlreadyStoppedCount = 0,
+                            quickCleanSkippedCount = 0,
+                            quickCleanAppDiagnostics = emptyList(),
+                            quickCleanExcludedDiagnostics = excludedDiagnostics,
+                            feedbackMessageRes = R.string.home_no_apps_to_stop,
+                            feedbackText = null,
+                            feedbackIsError = false,
+                            liveAnnouncement = UiText.Resource(R.string.home_no_apps_to_stop),
+                        )
+                    }
+                    return@launch
+                }
+
+                total = eligibleQueue.size
+
+                // Warm-up trip: the first launch of Android Settings / App Info in a session loads
+                // the Settings process and its screens into RAM. Opening App Info for the first
+                // candidate, returning immediately without stopping anything, and waiting for
+                // Settings to leave the foreground ensures that overhead is already counted in the
+                // "before" baseline, so the before->after delta measures what force-stops freed.
+                val firstCandidate = eligibleQueue.first()
+                val warmUpExecutor = quickCleanWarmUpExecutorForTest
+                val shouldRunRealWarmUp = warmUpExecutor == null && quickCleanForceStopExecutorForTest == null
+                if (warmUpExecutor != null || shouldRunRealWarmUp) {
+                    runCatching {
+                        withTimeoutOrNull(perAppTimeoutMillis.coerceAtLeast(500L)) {
+                            if (warmUpExecutor != null) {
+                                warmUpExecutor(firstCandidate)
+                            } else {
+                                ActionEngine.warmUpAppDetailsRoundTrip(ctx, firstCandidate.packageName)
+                            }
+                        }
+                    }
+                    waitForSettingsExitAndSettle(ctx)
+                    val baselineAfterWarmUp = runCatching { realAdapter.readSnapshot() }.getOrNull()
+                    if (baselineAfterWarmUp != null &&
+                        baselineAfterWarmUp.memoryAvailableBytes != null &&
+                        (baselineAfterWarmUp.memoryTotalBytes ?: 0L) > 0L
+                    ) {
+                        frozenBefore = baselineAfterWarmUp
+                        _uiState.update {
+                            it.copy(
+                                snapshot = baselineAfterWarmUp,
+                                baselineSnapshot = baselineAfterWarmUp,
+                                quickCleanBeforeSnapshot = baselineAfterWarmUp,
+                                memoryPressure = HeadroomAnalyzer.analyzeMemory(baselineAfterWarmUp),
+                                storagePressure = HeadroomAnalyzer.analyzeStorage(baselineAfterWarmUp),
+                            )
+                        }
+                    }
+                }
+
+                var serviceDisabledMidRun = false
+                val queueDeadlineMs = System.currentTimeMillis() + queueTimeoutMillis.coerceAtLeast(1_000L)
+
+                try {
+                    for (index in eligibleQueue.indices) {
+                        val queueRemainingMs = queueDeadlineMs - System.currentTimeMillis()
+                        if (queueRemainingMs <= 0L) {
+                            skippedDetails.add("Queue - queue_timeout")
+                            for (unvisitedIdx in index until eligibleQueue.size) {
+                                val unvisited = eligibleQueue[unvisitedIdx]
+                                skippedPackages.add(unvisited.packageName)
+                                appDiagnostics.add(
+                                    QuickCleanAppDiagnostic(
+                                        packageName = unvisited.packageName,
+                                        label = unvisited.label,
+                                        status = QuickCleanAppOutcomeStatus.SKIPPED,
+                                        reasonCode = "queue_timeout",
+                                    )
+                                )
+                            }
+                            break
+                        }
+                        val app = eligibleQueue[index]
+                        if (app.packageName == ctx.packageName) continue
+                        val remaining = total - index
+                        val stepBudgetMs = minOf(perAppTimeoutMillis.coerceAtLeast(500L), queueRemainingMs)
+                        _uiState.update {
+                            it.copy(
+                                quickCleanCurrentApp = app.label,
+                                quickCleanRemainingCount = remaining,
+                                quickCleanTotalCount = total,
+                                quickCleanStoppedCount = stoppedPackages.size,
+                                quickCleanAlreadyStoppedCount = alreadyStoppedPackages.size,
+                                quickCleanSkippedCount = skippedPackages.size,
+                                ramCleanProgress = (index.toFloat() / total.toFloat()).coerceIn(0.05f, 0.92f),
+                            )
+                        }
+
+                        val outcome = try {
+                            executeQuickCleanForceStopStep(
+                                ctx = ctx,
+                                app = app,
+                                homeLauncherPkg = homeLauncherPkg,
+                                homeLauncherPkgs = homeLauncherPkgs,
+                                resolvedSettingsPkgs = resolvedSettingsPkgs,
+                                enabledImes = enabledImes,
+                                protectedPkgs = protectedPkgs,
+                                stepTimeoutMillis = stepBudgetMs,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            ActionExecutionOutcome(
+                                packageName = app.packageName,
+                                appLabel = app.label,
+                                actionType = MaintenanceActionType.FORCE_STOP,
+                                result = MaintenanceActionResult.FAILED,
+                                reasonCode = "step_error:${t.javaClass.simpleName}",
+                            )
+                        }
+
+                        if (outcome.reasonCode == "service_not_enabled") {
+                            serviceDisabledMidRun = true
+                            skippedPackages.add(app.packageName)
+                            skippedDetails.add("${app.label} - ${outcome.reasonCode}")
+                            appDiagnostics.add(
+                                QuickCleanAppDiagnostic(
+                                    packageName = app.packageName,
+                                    label = app.label,
+                                    status = QuickCleanAppOutcomeStatus.SKIPPED,
+                                    reasonCode = outcome.reasonCode,
+                                )
+                            )
+                            break
+                        }
+
+                        when {
+                            outcome.result == MaintenanceActionResult.DONE_CONFIRMED -> {
+                                stoppedPackages.add(app.packageName)
+                                appDiagnostics.add(
+                                    QuickCleanAppDiagnostic(
+                                        packageName = app.packageName,
+                                        label = app.label,
+                                        status = QuickCleanAppOutcomeStatus.STOPPED,
+                                        reasonCode = outcome.reasonCode,
+                                    )
+                                )
+                            }
+                            outcome.reasonCode == "already_stopped" -> {
+                                alreadyStoppedPackages.add(app.packageName)
+                                appDiagnostics.add(
+                                    QuickCleanAppDiagnostic(
+                                        packageName = app.packageName,
+                                        label = app.label,
+                                        status = QuickCleanAppOutcomeStatus.ALREADY_STOPPED,
+                                        reasonCode = outcome.reasonCode,
+                                    )
+                                )
+                            }
+                            else -> {
+                                skippedPackages.add(app.packageName)
+                                skippedDetails.add("${app.label} - ${outcome.reasonCode}")
+                                appDiagnostics.add(
+                                    QuickCleanAppDiagnostic(
+                                        packageName = app.packageName,
+                                        label = app.label,
+                                        status = QuickCleanAppOutcomeStatus.SKIPPED,
+                                        reasonCode = outcome.reasonCode,
+                                    )
+                                )
+                            }
+                        }
+
+                        _uiState.update {
+                            it.copy(
+                                quickCleanCandidateCount = total,
+                                quickCleanStoppedCount = stoppedPackages.size,
+                                quickCleanAlreadyStoppedCount = alreadyStoppedPackages.size,
+                                quickCleanSkippedCount = skippedPackages.size,
+                                quickCleanSkippedDetails = skippedDetails.toList(),
+                                quickCleanAppDiagnostics = appDiagnostics.toList(),
+                                quickCleanExcludedDiagnostics = excludedDiagnostics,
+                                quickCleanRemainingCount = (total - index - 1).coerceAtLeast(0),
+                                ramCleanProgress = ((index + 1).toFloat() / total.toFloat()).coerceIn(0.08f, 0.94f),
+                            )
+                        }
+                    }
+                } finally {
+                    quickCleanOutcomeDeferred = null
+                }
+
+                if (serviceDisabledMidRun) {
+                    _uiState.update {
+                        it.copy(
+                            permissionsStatus = it.permissionsStatus.copy(hasAccessibilityService = false),
+                            isRescueRunning = false,
+                            isRamCleaning = false,
+                            ramCleanProgress = null,
+                            quickCleanCurrentApp = null,
+                            quickCleanRemainingCount = 0,
+                            quickCleanTotalCount = 0,
+                            quickCleanA11yPromptActive = true,
+                            feedbackMessageRes = null,
+                            feedbackText = null,
+                            feedbackIsError = false,
+                            liveAnnouncement = UiText.Resource(R.string.home_a11y_short_reason),
+                        )
+                    }
+                    return@launch
+                }
+
+                // Ensure Settings is closed, then wait up to 8s for the Settings process to exit
+                // (and at least settleDelayMillis when > 0) before reading the "after" RAM sample.
+                if (settleDelayMillis > 0L || isSettingsProcessRunningForTest != null) {
+                    _uiState.update {
+                        it.copy(
+                            quickCleanCurrentApp = null,
+                            quickCleanRemainingCount = 0,
+                            ramCleanProgress = 0.96f,
+                        )
+                    }
+                    waitForSettingsExitAndSettle(ctx)
+                }
+
+                val (perms, appsAfter, after) = coroutineScope {
+                    val permsDef = async { runCatching { realAdapter.readPermissionsStatus() }.getOrNull() }
+                    val appsDef = async {
+                        runCatching { realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs) }.getOrNull()
+                    }
+                    val snapDef = async { runCatching { realAdapter.readSnapshot() }.getOrNull() }
+                    Triple(
+                        permsDef.await() ?: _uiState.value.permissionsStatus,
+                        appsDef.await() ?: discoveredApps,
+                        snapDef.await() ?: frozenBefore,
+                    )
+                }
+
+                val safeBefore = frozenBefore ?: after
+                val now = System.currentTimeMillis()
+                val delta = RescueDelta(
+                    baselineSnapshot = safeBefore,
+                    currentSnapshot = after,
+                    visitedHandoff = null,
+                    verifiedAtMillis = now,
+                )
+                val outcome = HeadroomAnalyzer.recommendOutcome(
+                    symptom = _uiState.value.selectedSymptom,
+                    snapshot = after,
+                    hasCandidateApps = appsAfter.isNotEmpty(),
+                )
+                val result = RescueResult(
+                    outcomeType = outcome,
+                    completedActions = stoppedPackages.toList(),
+                    skippedActions = skippedPackages.toList(),
+                    ownCacheBeforeBytes = 0L,
+                    ownCacheDeletedBytes = 0L,
+                    ownCacheFailures = 0,
+                    delta = delta,
+                    allocatableCacheBytes = after.allocatableCacheBytes,
+                    discoveredAppsCount = appsAfter.size,
+                    activeAppsCount = appsAfter.count { it.isLikelyActive },
+                    processesSignaledCount = stoppedPackages.size,
+                    appsClosedPackages = stoppedPackages.toList(),
+                    settledAtMillis = now,
+                )
+
+                _uiState.update { state ->
+                    val preservedSelection = state.selectedApp?.let { prev ->
+                        appsAfter.find { it.packageName == prev.packageName }
+                    } ?: appsAfter.firstOrNull()
+                    state.copy(
+                        snapshot = after,
+                        baselineSnapshot = safeBefore,
+                        quickCleanBeforeSnapshot = safeBefore,
+                        permissionsStatus = perms,
+                        memoryPressure = HeadroomAnalyzer.analyzeMemory(after),
+                        storagePressure = HeadroomAnalyzer.analyzeStorage(after),
+                        candidateApps = appsAfter,
+                        selectedApp = preservedSelection,
+                        isRescueRunning = false,
+                        isRamCleaning = false,
+                        isCacheCleaning = false,
+                        ramCleanProgress = null,
+                        cacheCleanProgress = null,
+                        quickCleanCurrentApp = null,
+                        quickCleanRemainingCount = 0,
+                        quickCleanTotalCount = total,
+                        quickCleanCandidateCount = total,
+                        quickCleanStoppedCount = stoppedPackages.size,
+                        quickCleanAlreadyStoppedCount = alreadyStoppedPackages.size,
+                        quickCleanSkippedCount = skippedPackages.size,
+                        quickCleanSkippedDetails = skippedDetails.toList(),
+                        quickCleanAppDiagnostics = appDiagnostics.toList(),
+                        quickCleanExcludedDiagnostics = excludedDiagnostics,
+                        result = result,
+                        latestDelta = delta,
+                        liveAnnouncement = UiText.Resource(R.string.home_done),
+                    )
+                }
+
+                runCatching {
+                    preferencesRepository.recordRescueRun(
+                        RescueRunRecord(
+                            id = UUID.randomUUID().toString(),
+                            timestampMillis = now,
+                            symptom = _uiState.value.selectedSymptom,
+                            outcomeType = outcome,
+                            cleanedBytes = 0L,
+                            memoryDeltaBytes = delta.memoryDeltaBytes,
+                            capabilityMode = after.capabilityMode,
+                            appsClosedCount = stoppedPackages.size,
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                quickCleanOutcomeDeferred = null
+                throw e
+            } catch (t: Throwable) {
+                quickCleanOutcomeDeferred = null
+                val fallbackSnap = frozenBefore ?: _uiState.value.snapshot ?: emptyDeviceSnapshot()
+                val errCode = "clean_error:${t.javaClass.simpleName}"
+                val details = (skippedDetails + errCode).distinct()
+                val now = System.currentTimeMillis()
+                val delta = RescueDelta(
+                    baselineSnapshot = fallbackSnap,
+                    currentSnapshot = fallbackSnap,
+                    visitedHandoff = null,
+                    verifiedAtMillis = now,
+                )
+                val result = RescueResult(
+                    outcomeType = HeadroomAnalyzer.recommendOutcome(
+                        symptom = _uiState.value.selectedSymptom,
+                        snapshot = fallbackSnap,
+                        hasCandidateApps = _uiState.value.candidateApps.isNotEmpty(),
+                    ),
+                    completedActions = stoppedPackages.toList(),
+                    skippedActions = skippedPackages.toList(),
+                    ownCacheBeforeBytes = 0L,
+                    ownCacheDeletedBytes = 0L,
+                    ownCacheFailures = 0,
+                    delta = delta,
+                    allocatableCacheBytes = fallbackSnap.allocatableCacheBytes,
+                    discoveredAppsCount = _uiState.value.candidateApps.size,
+                    activeAppsCount = _uiState.value.candidateApps.count { it.isLikelyActive },
+                    processesSignaledCount = stoppedPackages.size,
+                    appsClosedPackages = stoppedPackages.toList(),
+                    settledAtMillis = now,
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        snapshot = fallbackSnap,
+                        quickCleanBeforeSnapshot = fallbackSnap,
+                        isRescueRunning = false,
+                        isRamCleaning = false,
+                        isCacheCleaning = false,
+                        ramCleanProgress = null,
+                        cacheCleanProgress = null,
+                        quickCleanCurrentApp = null,
+                        quickCleanRemainingCount = 0,
+                        quickCleanTotalCount = total,
+                        quickCleanCandidateCount = total,
+                        quickCleanStoppedCount = stoppedPackages.size,
+                        quickCleanAlreadyStoppedCount = alreadyStoppedPackages.size,
+                        quickCleanSkippedCount = skippedPackages.size,
+                        quickCleanSkippedDetails = details,
+                        quickCleanAppDiagnostics = appDiagnostics.toList(),
+                        quickCleanExcludedDiagnostics = excludedDiagnostics,
+                        result = result,
+                        latestDelta = delta,
+                        feedbackMessageRes = null,
+                        feedbackText = UiText.Plain(errCode),
+                        feedbackIsError = true,
+                        liveAnnouncement = UiText.Plain(errCode),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun emptyDeviceSnapshot(): DeviceSnapshot = DeviceSnapshot(
+        capturedAtMillis = System.currentTimeMillis(),
+        memoryAvailableBytes = null,
+        memoryTotalBytes = null,
+        memoryLowThresholdBytes = null,
+        isLowMemoryFlag = null,
+        isLowRamDevice = false,
+        storageAvailableBytes = null,
+        storageTotalBytes = null,
+        allocatableCacheBytes = null,
+        ownCacheBytes = 0L,
+        capabilityMode = CapabilityMode.STANDARD_TV,
+        canLaunchAllCacheClear = false,
+        canLaunchStorageSettings = false,
+        thermalStatus = ThermalStatusBand.UNAVAILABLE,
+    )
+
+    private suspend fun executeQuickCleanForceStopStep(
+        ctx: Application,
+        app: AppCandidate,
+        homeLauncherPkg: String?,
+        homeLauncherPkgs: Set<String> = emptySet(),
+        resolvedSettingsPkgs: Set<String> = emptySet(),
+        enabledImes: Set<String>,
+        protectedPkgs: Set<String>,
+        stepTimeoutMillis: Long = perAppTimeoutMillis,
+    ): ActionExecutionOutcome {
+        quickCleanForceStopExecutorForTest?.let { executor ->
+            val testOutcome = try {
+                withTimeoutOrNull(stepTimeoutMillis.coerceAtLeast(500L)) {
+                    executor(app)
+                }
+            } catch (e: CancellationException) {
+                if (!coroutineContext.isActive) throw e
+                null
+            } ?: ActionExecutionOutcome(
+                packageName = app.packageName,
+                appLabel = app.label,
+                actionType = MaintenanceActionType.FORCE_STOP,
+                result = MaintenanceActionResult.FAILED,
+                reasonCode = "app_timeout",
+            )
+            runCatching {
+                coordinator.maintenanceRepo.recordActionLog(
+                    packageName = testOutcome.packageName,
+                    appLabel = testOutcome.appLabel,
+                    actionType = testOutcome.actionType.name,
+                    resultStatus = testOutcome.result.name,
+                    note = testOutcome.reasonCode,
+                    timestampMillis = testOutcome.timestampMillis,
+                )
+            }
+            return testOutcome
+        }
+
+        val deferred = CompletableDeferred<ActionExecutionOutcome>()
+        quickCleanOutcomeDeferred = deferred
+        val started = runCatching {
+            ActionEngine.startAction(
+                context = ctx,
+                packageName = app.packageName,
+                appLabel = app.label,
+                actionType = MaintenanceActionType.FORCE_STOP,
+                defaultLauncherPackage = homeLauncherPkg,
+                enabledImePackages = enabledImes,
+                userProtectedPackages = protectedPkgs,
+                homeLauncherPackages = homeLauncherPkgs,
+                resolvedSettingsPackages = resolvedSettingsPkgs,
+            )
+        }.getOrElse { t ->
+            quickCleanOutcomeDeferred = null
+            return ActionExecutionOutcome(
+                packageName = app.packageName,
+                appLabel = app.label,
+                actionType = MaintenanceActionType.FORCE_STOP,
+                result = MaintenanceActionResult.FAILED,
+                reasonCode = "start_error:${t.javaClass.simpleName}",
+            )
+        }
+        if (!started) {
+            val syncOutcome = if (deferred.isCompleted && !deferred.isCancelled) {
+                runCatching { deferred.await() }.getOrNull()
+            } else {
+                null
+            } ?: ActionEngine.latestOutcome.value?.takeIf { it.packageName == app.packageName }
+                ?: ActionExecutionOutcome(
+                    packageName = app.packageName,
+                    appLabel = app.label,
+                    actionType = MaintenanceActionType.FORCE_STOP,
+                    result = MaintenanceActionResult.NOT_SUPPORTED,
+                    reasonCode = "app_details_unavailable",
+                )
+            quickCleanOutcomeDeferred = null
+            return syncOutcome
+        }
+        val outcome = try {
+            withTimeoutOrNull(stepTimeoutMillis.coerceAtLeast(500L)) {
+                deferred.await()
+            }
+        } catch (e: CancellationException) {
+            if (!coroutineContext.isActive) throw e
+            null
+        } ?: run {
+            ActionEngine.cancelCurrentAction()
+            ActionExecutionOutcome(
+                packageName = app.packageName,
+                appLabel = app.label,
+                actionType = MaintenanceActionType.FORCE_STOP,
+                result = MaintenanceActionResult.FAILED,
+                reasonCode = "app_timeout",
+            )
+        }
+        quickCleanOutcomeDeferred = null
+        return outcome
     }
 
     fun closeBackgroundAppsStandalone(onComplete: (() -> Unit)? = null) {
@@ -968,17 +1654,20 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
             if (_uiState.value.baselineSnapshot == null) {
                 _uiState.update { it.copy(baselineSnapshot = lastQueueAppPreSnapshot) }
             }
-            if (systemActionBridge.openAppDetails(activity, targetApp.packageName)) {
-                _uiState.update {
-                    it.copy(
-                        selectedApp = targetApp,
-                        pendingHandoff = HandoffType.CLOSE_QUEUE_APP,
-                        feedbackMessageRes = null,
-                        liveAnnouncement = UiText.Resource(R.string.announce_android_confirmation),
-                    )
+            when (val res = systemActionBridge.openAppDetailsWithResult(activity, targetApp.packageName)) {
+                IntentLaunchResult.LAUNCHED -> {
+                    _uiState.update {
+                        it.copy(
+                            selectedApp = targetApp,
+                            pendingHandoff = HandoffType.CLOSE_QUEUE_APP,
+                            feedbackMessageRes = R.string.intent_opening_settings,
+                            feedbackText = UiText.Resource(R.string.intent_opening_settings),
+                            feedbackIsError = false,
+                            liveAnnouncement = UiText.Resource(R.string.announce_android_confirmation),
+                        )
+                    }
                 }
-            } else {
-                _uiState.update { it.copy(feedbackMessageRes = R.string.intent_unavailable_fallback) }
+                else -> setIntentFailureFeedback(res)
             }
         }
     }
@@ -1212,27 +1901,214 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
         AppFilter.RECENTLY_UPDATED -> apps.sortedByDescending { it.lastUpdateTimeMillis }
     }
 
+    private fun intentLaunchFailureRes(result: IntentLaunchResult): Int = when (result) {
+        IntentLaunchResult.NO_HANDLER -> R.string.intent_no_handler
+        IntentLaunchResult.BLOCKED -> R.string.intent_blocked
+        IntentLaunchResult.FAILED -> R.string.intent_failed
+        IntentLaunchResult.LAUNCHED -> R.string.intent_opening_settings
+    }
+
+    private fun setIntentLaunchedFeedback() {
+        _uiState.update {
+            it.copy(
+                feedbackMessageRes = R.string.intent_opening_settings,
+                feedbackText = UiText.Resource(R.string.intent_opening_settings),
+                feedbackIsError = false,
+            )
+        }
+    }
+
+    private fun setIntentFailureFeedback(result: IntentLaunchResult) {
+        val res = intentLaunchFailureRes(result)
+        _uiState.update {
+            it.copy(
+                feedbackMessageRes = res,
+                feedbackText = UiText.Resource(res),
+                feedbackIsError = true,
+            )
+        }
+    }
+
+    private fun actionReasonMessageRes(reasonCode: String): Int? = when (reasonCode) {
+        "service_not_enabled" -> R.string.action_reason_service_not_enabled
+        "settings_not_foreground" -> R.string.action_reason_settings_not_foreground
+        "app_details_unavailable" -> R.string.action_reason_app_details_unavailable
+        "force_stop_not_found" -> R.string.action_reason_force_stop_not_found
+        "force_stop_disabled" -> R.string.action_reason_force_stop_disabled
+        "already_stopped" -> R.string.action_reason_already_stopped
+        "confirm_dialog_not_found" -> R.string.action_reason_confirm_dialog_not_found
+        "confirm_button_not_found" -> R.string.action_reason_confirm_button_not_found
+        "confirm_click_rejected" -> R.string.action_reason_confirm_click_rejected
+        "confirm_click_failed" -> R.string.action_reason_confirm_click_failed
+        "stop_not_confirmed" -> R.string.action_reason_stop_not_confirmed
+        "app_timeout" -> R.string.action_reason_app_timeout
+        "queue_timeout" -> R.string.action_reason_queue_timeout
+        "verification_unconfirmed" -> R.string.action_reason_verification_unconfirmed
+        "protected_app" -> R.string.action_reason_protected_app
+        "clear_cache_not_found" -> R.string.action_reason_clear_cache_not_found
+        "clear_cache_disabled" -> R.string.action_reason_clear_cache_disabled
+        else -> null
+    }
+
+    private suspend fun waitForSettingsExitAndSettle(ctx: Application) {
+        if (settleDelayMillis <= 0L && isSettingsProcessRunningForTest == null) return
+        runCatching { ActionEngine.ensureReturnedFromSettings(ctx.packageName) }
+        val settleStartMs = System.currentTimeMillis()
+        val maxWaitMs = maxOf(settleTimeoutMillis, settleDelayMillis)
+        val deadlineMs = settleStartMs + maxWaitMs
+        val checkSettingsRunning: () -> Boolean = isSettingsProcessRunningForTest
+            ?: { realAdapter.isSettingsProcessRunning() }
+        val pollStepMs = settlePollIntervalMillis.coerceAtLeast(20L)
+
+        while (System.currentTimeMillis() < deadlineMs) {
+            val elapsed = System.currentTimeMillis() - settleStartMs
+            val settingsRunning = runCatching { checkSettingsRunning() }.getOrDefault(false)
+            if (!settingsRunning && elapsed >= settleDelayMillis) {
+                break
+            }
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            if (remainingMs <= 0L) break
+            delay(minOf(pollStepMs, remainingMs))
+        }
+    }
+
+    internal fun buildExcludedDiagnostics(
+        discoveredApps: List<AppCandidate>,
+        eligiblePackages: Set<String>,
+        selfPackageName: String,
+        homeLauncherPackage: String?,
+        enabledImePackages: Set<String>,
+        userProtectedPackages: Set<String>,
+        homeLauncherPackages: Set<String> = emptySet(),
+        resolvedSettingsPackages: Set<String> = emptySet(),
+    ): List<QuickCleanAppDiagnostic> {
+        val pm = getApplication<Application>().packageManager
+        val result = linkedMapOf<String, QuickCleanAppDiagnostic>()
+        for (app in discoveredApps) {
+            if (app.packageName in eligiblePackages) continue
+            val protection = ProtectedAppsPolicy.evaluate(
+                packageName = app.packageName,
+                selfPackageName = selfPackageName,
+                defaultLauncherPackage = homeLauncherPackage,
+                enabledImePackages = enabledImePackages,
+                userProtectedPackages = userProtectedPackages,
+                homeLauncherPackages = homeLauncherPackages,
+                resolvedSettingsPackages = resolvedSettingsPackages,
+            )
+            val reason = when {
+                app.packageName == selfPackageName -> "self_app"
+                protection.isProtected -> protection.reasonCode ?: "protected_app"
+                app.isProtected -> app.protectedReasonCode ?: "protected_app"
+                app.activityStatus == AppActivityStatus.FORCE_STOPPED -> "flag_stopped"
+                else -> "no_launcher_or_process"
+            }
+            result[app.packageName] = QuickCleanAppDiagnostic(
+                packageName = app.packageName,
+                label = app.label,
+                status = QuickCleanAppOutcomeStatus.EXCLUDED,
+                reasonCode = reason,
+            )
+        }
+        // Guarantee TV Rescue itself and resolved home launcher(s) are visible in Details even
+        // though discoverCandidateApps omits them from the user-facing app list.
+        if (selfPackageName !in eligiblePackages && selfPackageName !in result) {
+            val selfLabel = runCatching { getLocalizedString(R.string.app_name) }.getOrDefault("TV Rescue")
+            result[selfPackageName] = QuickCleanAppDiagnostic(
+                packageName = selfPackageName,
+                label = selfLabel,
+                status = QuickCleanAppOutcomeStatus.EXCLUDED,
+                reasonCode = "self_app",
+            )
+        }
+        val allLaunchers = buildSet {
+            if (!homeLauncherPackage.isNullOrBlank()) add(homeLauncherPackage)
+            addAll(homeLauncherPackages)
+        }
+        for (launcherPkg in allLaunchers) {
+            if (launcherPkg in eligiblePackages || launcherPkg in result || launcherPkg == selfPackageName) continue
+            val launcherLabel = runCatching {
+                val appInfo = pm.getApplicationInfo(launcherPkg, 0)
+                pm.getApplicationLabel(appInfo).toString().ifBlank { launcherPkg }
+            }.getOrDefault(launcherPkg)
+            result[launcherPkg] = QuickCleanAppDiagnostic(
+                packageName = launcherPkg,
+                label = launcherLabel,
+                status = QuickCleanAppOutcomeStatus.EXCLUDED,
+                reasonCode = "protected_launcher",
+            )
+        }
+        return result.values.toList()
+    }
+
+    internal fun buildQuickCleanQueue(
+        discoveredApps: List<AppCandidate>,
+        selfPackageName: String,
+        homeLauncherPackage: String?,
+        enabledImePackages: Set<String>,
+        userProtectedPackages: Set<String>,
+        homeLauncherPackages: Set<String> = emptySet(),
+        resolvedSettingsPackages: Set<String> = emptySet(),
+    ): List<AppCandidate> {
+        return discoveredApps
+            .filter { app ->
+                if (app.packageName == selfPackageName) return@filter false
+                val isProtected = app.isProtected || ProtectedAppsPolicy.evaluate(
+                    packageName = app.packageName,
+                    selfPackageName = selfPackageName,
+                    defaultLauncherPackage = homeLauncherPackage,
+                    enabledImePackages = enabledImePackages,
+                    userProtectedPackages = userProtectedPackages,
+                    homeLauncherPackages = homeLauncherPackages,
+                    resolvedSettingsPackages = resolvedSettingsPackages,
+                ).isProtected
+                if (isProtected) return@filter false
+                if (app.activityStatus == AppActivityStatus.FORCE_STOPPED) return@filter false
+                // Include every non-protected app that has a LEANBACK_LAUNCHER/LAUNCHER activity
+                // (regardless of FLAG_SYSTEM — preinstalled streaming apps like YouTube, Netflix,
+                // Prime Video, Disney+, Spotify live in /system), or currently has a live running
+                // process / active usage signal.
+                app.hasLauncherEntry ||
+                    app.activityStatus == AppActivityStatus.LIVE_PROCESS ||
+                    app.isLikelyActive
+            }
+            .sortedWith(
+                compareByDescending<AppCandidate> { it.activityStatus == AppActivityStatus.LIVE_PROCESS }
+                    .thenByDescending { it.isLikelyActive }
+                    .thenByDescending { it.hasLauncherEntry }
+                    .thenByDescending { it.pssBytes ?: 0L }
+                    .thenBy { it.label.lowercase() }
+            )
+    }
+
     fun launchAppDetails(activity: Activity?, packageName: String) {
         val currentSnapshot = _uiState.value.snapshot
         if (currentSnapshot != null && _uiState.value.baselineSnapshot == null) {
             _uiState.update { it.copy(baselineSnapshot = currentSnapshot) }
         }
-        if (systemActionBridge.openAppDetails(activity, packageName)) {
-            _uiState.update {
-                it.copy(
-                    pendingHandoff = HandoffType.APP_CONTROLS,
-                    feedbackMessageRes = null,
-                    liveAnnouncement = UiText.Resource(R.string.announce_android_confirmation),
-                )
+        when (val res = systemActionBridge.openAppDetailsWithResult(activity, packageName)) {
+            IntentLaunchResult.LAUNCHED -> {
+                _uiState.update {
+                    it.copy(
+                        pendingHandoff = HandoffType.APP_CONTROLS,
+                        feedbackMessageRes = R.string.intent_opening_settings,
+                        feedbackText = UiText.Resource(R.string.intent_opening_settings),
+                        feedbackIsError = false,
+                        liveAnnouncement = UiText.Resource(R.string.announce_android_confirmation),
+                    )
+                }
             }
-        } else {
-            _uiState.update { it.copy(feedbackMessageRes = R.string.intent_unavailable_fallback) }
+            else -> setIntentFailureFeedback(res)
         }
     }
 
     fun launchAllAppsSettings(activity: Activity?) {
-        if (systemActionBridge.openAllAppsSettings(activity)) markPendingHandoff(HandoffType.ALL_APPS_SETTINGS)
-        else _uiState.update { it.copy(feedbackMessageRes = R.string.settings_intent_unavailable) }
+        when (val res = systemActionBridge.openAllAppsSettingsWithResult(activity)) {
+            IntentLaunchResult.LAUNCHED -> {
+                markPendingHandoff(HandoffType.ALL_APPS_SETTINGS)
+                setIntentLaunchedFeedback()
+            }
+            else -> setIntentFailureFeedback(res)
+        }
     }
 
     fun launchUsageAccessSettings(activity: Activity?): UsageAccessLaunchOutcome {
@@ -1240,13 +2116,14 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
         when (outcome) {
             UsageAccessLaunchOutcome.OPENED_USAGE_ACCESS -> {
                 markPendingHandoff(HandoffType.USAGE_ACCESS)
+                setIntentLaunchedFeedback()
             }
             UsageAccessLaunchOutcome.FELL_BACK_TO_APP_SETTINGS -> {
                 markPendingHandoff(HandoffType.USAGE_ACCESS)
                 _uiState.update {
                     it.copy(
                         feedbackMessageRes = R.string.usage_access_fallback_snackbar,
-                        feedbackText = null,
+                        feedbackText = UiText.Resource(R.string.usage_access_fallback_snackbar),
                         feedbackIsError = false,
                     )
                 }
@@ -1254,8 +2131,8 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
             UsageAccessLaunchOutcome.UNAVAILABLE -> {
                 _uiState.update {
                     it.copy(
-                        feedbackMessageRes = R.string.usage_access_fallback_snackbar,
-                        feedbackText = null,
+                        feedbackMessageRes = R.string.intent_no_handler,
+                        feedbackText = UiText.Resource(R.string.intent_no_handler),
                         feedbackIsError = true,
                     )
                 }
@@ -1272,14 +2149,29 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
         val storageIntent = systemActionBridge.buildStorageSettingsIntent()
         if (storageIntent != null) {
             markPendingHandoff(HandoffType.STORAGE_SETTINGS)
-            launchForResult(storageIntent)
+            try {
+                launchForResult(storageIntent)
+                setIntentLaunchedFeedback()
+            } catch (_: ActivityNotFoundException) {
+                setIntentFailureFeedback(IntentLaunchResult.NO_HANDLER)
+            } catch (_: SecurityException) {
+                setIntentFailureFeedback(IntentLaunchResult.BLOCKED)
+            } catch (_: Throwable) {
+                setIntentFailureFeedback(IntentLaunchResult.FAILED)
+            }
         } else {
-            _uiState.update { it.copy(feedbackMessageRes = R.string.storage_unavailable_fallback) }
+            when (val res = systemActionBridge.openStorageSettingsWithResult(null)) {
+                IntentLaunchResult.LAUNCHED -> {
+                    markPendingHandoff(HandoffType.STORAGE_SETTINGS)
+                    setIntentLaunchedFeedback()
+                }
+                else -> setIntentFailureFeedback(res)
+            }
         }
     }
 
     fun openRestartConfirmDialog() {
-        _uiState.update { it.copy(showRestartConfirmDialog = true, feedbackMessageRes = null) }
+        _uiState.update { it.copy(showRestartConfirmDialog = true, feedbackMessageRes = null, feedbackText = null) }
     }
 
     fun dismissRestartConfirmDialog() {
@@ -1291,19 +2183,30 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 showRestartConfirmDialog = false,
                 feedbackMessageRes = R.string.restart_manual_hint,
+                feedbackText = UiText.Resource(R.string.restart_manual_hint),
                 feedbackIsError = false,
             )
         }
     }
 
     fun launchDeviceSettings(activity: Activity?) {
-        if (systemActionBridge.openDeviceSettingsForRestartOrUpdate(activity)) markPendingHandoff(HandoffType.DEVICE_SETTINGS)
-        else _uiState.update { it.copy(feedbackMessageRes = R.string.settings_intent_unavailable) }
+        when (val res = systemActionBridge.openDeviceSettingsForRestartOrUpdateWithResult(activity)) {
+            IntentLaunchResult.LAUNCHED -> {
+                markPendingHandoff(HandoffType.DEVICE_SETTINGS)
+                setIntentLaunchedFeedback()
+            }
+            else -> setIntentFailureFeedback(res)
+        }
     }
 
     fun launchPlayStoreUpdates(activity: Activity?) {
-        if (systemActionBridge.openPlayStoreUpdates(activity)) markPendingHandoff(HandoffType.PLAY_UPDATES)
-        else _uiState.update { it.copy(feedbackMessageRes = R.string.settings_intent_unavailable) }
+        when (val res = systemActionBridge.openPlayStoreUpdatesWithResult(activity)) {
+            IntentLaunchResult.LAUNCHED -> {
+                markPendingHandoff(HandoffType.PLAY_UPDATES)
+                setIntentLaunchedFeedback()
+            }
+            else -> setIntentFailureFeedback(res)
+        }
     }
 
     // ---- MVP + v1.1 Module Operations ----
@@ -1312,7 +2215,13 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
         if (app.isImmutableCore) return
         viewModelScope.launch {
             coordinator.setAppProtected(app.packageName, app.label, !app.isProtected)
-            _uiState.update { it.copy(feedbackMessageRes = R.string.feedback_action_applied) }
+            _uiState.update {
+                it.copy(
+                    feedbackMessageRes = R.string.feedback_action_applied,
+                    feedbackText = null,
+                    feedbackIsError = false,
+                )
+            }
         }
     }
 
@@ -1330,8 +2239,63 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openAccessibilitySettings(activity: Activity?) {
-        if (!systemActionBridge.openAccessibilitySettings(activity)) {
-            _uiState.update { it.copy(feedbackMessageRes = R.string.settings_intent_unavailable) }
+        val result = runCatching {
+            systemActionBridge.openAccessibilitySettingsDetailed(activity)
+        }.getOrElse { t ->
+            com.example.data.system.AccessibilitySettingsLaunchResult(
+                outcome = AccessibilitySettingsLaunchOutcome.FAILED,
+                detail = listOfNotNull(t.javaClass.simpleName, t.message?.takeIf { it.isNotBlank() }).joinToString(": "),
+            )
+        }
+        when (result.outcome) {
+            AccessibilitySettingsLaunchOutcome.OPENED_ACCESSIBILITY -> {
+                setIntentLaunchedFeedback()
+            }
+            AccessibilitySettingsLaunchOutcome.OPENED_ACCESSIBILITY_NO_SERVICE_LIST -> {
+                _uiState.update {
+                    it.copy(
+                        feedbackMessageRes = R.string.intent_accessibility_no_list,
+                        feedbackText = UiText.Resource(R.string.intent_accessibility_no_list),
+                        feedbackIsError = true,
+                    )
+                }
+            }
+            AccessibilitySettingsLaunchOutcome.OPENED_SETTINGS_FALLBACK -> {
+                val reason = result.detail?.takeIf { it.isNotBlank() } ?: IntentLaunchResult.NO_HANDLER.name
+                _uiState.update {
+                    it.copy(
+                        feedbackMessageRes = R.string.intent_accessibility_fallback_settings,
+                        feedbackText = UiText.Resource(R.string.intent_accessibility_fallback_settings, listOf(reason)),
+                        feedbackIsError = true,
+                    )
+                }
+            }
+            AccessibilitySettingsLaunchOutcome.NO_HANDLER,
+            AccessibilitySettingsLaunchOutcome.BLOCKED,
+            AccessibilitySettingsLaunchOutcome.FAILED,
+            -> {
+                val baseRes = when (result.outcome) {
+                    AccessibilitySettingsLaunchOutcome.NO_HANDLER -> R.string.intent_no_handler
+                    AccessibilitySettingsLaunchOutcome.BLOCKED -> R.string.intent_blocked
+                    else -> R.string.intent_failed
+                }
+                val detail = result.detail?.takeIf { it.isNotBlank() }
+                val uiText = if (detail != null) {
+                    UiText.Resource(
+                        R.string.intent_launch_failed_detail,
+                        listOf(getLocalizedString(baseRes), detail),
+                    )
+                } else {
+                    UiText.Resource(baseRes)
+                }
+                _uiState.update {
+                    it.copy(
+                        feedbackMessageRes = baseRes,
+                        feedbackText = uiText,
+                        feedbackIsError = true,
+                    )
+                }
+            }
         }
     }
 
@@ -1440,31 +2404,46 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun handleActionEngineOutcome(outcome: ActionExecutionOutcome) {
         viewModelScope.launch {
-            coordinator.maintenanceRepo.recordActionLog(
-                packageName = outcome.packageName,
-                appLabel = outcome.appLabel,
-                actionType = outcome.actionType.name,
-                resultStatus = outcome.result.name,
-                note = outcome.reasonCode,
-                timestampMillis = outcome.timestampMillis,
-            )
+            runCatching {
+                coordinator.maintenanceRepo.recordActionLog(
+                    packageName = outcome.packageName,
+                    appLabel = outcome.appLabel,
+                    actionType = outcome.actionType.name,
+                    resultStatus = outcome.result.name,
+                    note = outcome.reasonCode,
+                    timestampMillis = outcome.timestampMillis,
+                )
+            }
         }
-        val msgRes = when (outcome.result) {
-            MaintenanceActionResult.DONE_CONFIRMED -> R.string.action_outcome_done_confirmed
-            MaintenanceActionResult.NOT_SUPPORTED -> R.string.action_outcome_not_supported
-            MaintenanceActionResult.FAILED -> R.string.action_outcome_failed
+        val activeBatch = quickCleanOutcomeDeferred
+        if (activeBatch != null && activeBatch.isActive) {
+            runCatching { activeBatch.complete(outcome) }
+            return
         }
-        _uiState.update { state ->
-            state.copy(
-                feedbackMessageRes = msgRes,
-                feedbackText = null,
-                feedbackIsError = outcome.result != MaintenanceActionResult.DONE_CONFIRMED,
-                lastActionFailurePackage = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) outcome.packageName else null,
-                lastActionFailureLabel = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) outcome.appLabel else null,
-                lastActionFailureNote = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) outcome.reasonCode else null,
-            )
+        runCatching {
+            val msgRes = when (outcome.result) {
+                MaintenanceActionResult.DONE_CONFIRMED -> R.string.action_outcome_done_confirmed
+                MaintenanceActionResult.NOT_SUPPORTED -> R.string.action_outcome_not_supported
+                MaintenanceActionResult.FAILED -> R.string.action_outcome_failed
+            }
+            val reasonText = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) {
+                actionReasonMessageRes(outcome.reasonCode)?.let { UiText.Resource(it) }
+                    ?: UiText.Resource(msgRes)
+            } else {
+                null
+            }
+            _uiState.update { state ->
+                state.copy(
+                    feedbackMessageRes = msgRes,
+                    feedbackText = reasonText,
+                    feedbackIsError = outcome.result != MaintenanceActionResult.DONE_CONFIRMED,
+                    lastActionFailurePackage = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) outcome.packageName else null,
+                    lastActionFailureLabel = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) outcome.appLabel else null,
+                    lastActionFailureNote = if (outcome.result != MaintenanceActionResult.DONE_CONFIRMED) outcome.reasonCode else null,
+                )
+            }
+            refreshTelemetry()
         }
-        refreshTelemetry()
     }
 
     fun dismissActionFailure() {
@@ -1540,10 +2519,14 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
 
     fun launchStreamingMode(packageName: String, activity: Activity?) {
         viewModelScope.launch {
-            val launched = systemActionBridge.launchAppByPackage(activity, packageName)
+            val res = systemActionBridge.launchAppByPackageWithResult(activity, packageName)
+            val launched = res == IntentLaunchResult.LAUNCHED
+            val feedbackRes = if (launched) R.string.intent_opening_settings else intentLaunchFailureRes(res)
             _uiState.update {
                 it.copy(
-                    feedbackMessageRes = if (launched) null else R.string.intent_unavailable_fallback,
+                    feedbackMessageRes = feedbackRes,
+                    feedbackText = UiText.Resource(feedbackRes),
+                    feedbackIsError = !launched,
                     modules = it.modules.copy(
                         speedUpTweaks = it.modules.speedUpTweaks.copy(
                             streamingModeActive = launched,
@@ -1597,56 +2580,71 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun launchUninstallPrompt(activity: Activity?, packageName: String) {
-        if (systemActionBridge.launchUninstallPrompt(activity, packageName)) {
-            markPendingHandoff(HandoffType.APP_CONTROLS)
-        } else {
-            _uiState.update { it.copy(feedbackMessageRes = R.string.intent_unavailable_fallback) }
+        when (val res = systemActionBridge.launchUninstallPromptWithResult(activity, packageName)) {
+            IntentLaunchResult.LAUNCHED -> {
+                markPendingHandoff(HandoffType.APP_CONTROLS)
+                setIntentLaunchedFeedback()
+            }
+            else -> setIntentFailureFeedback(res)
         }
     }
 
     fun openDeveloperOptions(activity: Activity?) {
-        if (!systemActionBridge.openDeveloperOptions(activity)) {
-            _uiState.update { it.copy(feedbackMessageRes = R.string.settings_intent_unavailable) }
+        when (val res = systemActionBridge.openDeveloperOptionsWithResult(activity)) {
+            IntentLaunchResult.LAUNCHED -> setIntentLaunchedFeedback()
+            else -> setIntentFailureFeedback(res)
         }
     }
 
     fun openNetworkSettings(activity: Activity?) {
-        if (systemActionBridge.openNetworkSettings(activity)) {
-            markPendingHandoff(HandoffType.DEVICE_SETTINGS)
-        } else {
-            _uiState.update { it.copy(feedbackMessageRes = R.string.settings_intent_unavailable) }
+        when (val res = systemActionBridge.openNetworkSettingsWithResult(activity)) {
+            IntentLaunchResult.LAUNCHED -> {
+                markPendingHandoff(HandoffType.DEVICE_SETTINGS)
+                setIntentLaunchedFeedback()
+            }
+            else -> setIntentFailureFeedback(res)
         }
     }
 
     fun onSystemHandoffReturned() {
         val pending = _uiState.value.pendingHandoff
         if (pending == null) {
-            refreshTelemetry()
+            if (!_uiState.value.isRescueRunning && !_uiState.value.isRamCleaning) {
+                refreshTelemetry()
+            }
             return
         }
         viewModelScope.launch {
-            val protectedPkgs = _uiState.value.modules.protectedPackages
-            val refreshed = realAdapter.readSnapshot()
-            val perms = realAdapter.readPermissionsStatus()
-            val apps = realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs)
-            val baseline = _uiState.value.baselineSnapshot ?: _uiState.value.snapshot ?: refreshed
-            val delta = RescueDelta(baseline, refreshed, pending, System.currentTimeMillis())
+            try {
+                val protectedPkgs = _uiState.value.modules.protectedPackages
+                val refreshed = runCatching { realAdapter.readSnapshot() }.getOrNull()
+                    ?: _uiState.value.snapshot
+                    ?: emptyDeviceSnapshot()
+                val perms = runCatching { realAdapter.readPermissionsStatus() }.getOrNull()
+                    ?: _uiState.value.permissionsStatus
+                val apps = runCatching {
+                    realAdapter.discoverCandidateApps(userProtectedPackages = protectedPkgs)
+                }.getOrElse { _uiState.value.candidateApps }
+                val baseline = _uiState.value.baselineSnapshot ?: _uiState.value.snapshot ?: refreshed
+                val delta = RescueDelta(baseline, refreshed, pending, System.currentTimeMillis())
 
-            val preAppMem = lastQueueAppPreSnapshot?.memoryAvailableBytes
-            val nowMem = refreshed.memoryAvailableBytes
-            val perAppDelta = if (preAppMem != null && nowMem != null) nowMem - preAppMem else null
-            lastQueueAppPreSnapshot = null
+                val preAppMem = lastQueueAppPreSnapshot?.memoryAvailableBytes
+                val nowMem = refreshed.memoryAvailableBytes
+                val perAppDelta = if (preAppMem != null && nowMem != null) nowMem - preAppMem else null
+                lastQueueAppPreSnapshot = null
 
-            val updatedModules = coordinator.buildModulesState(
-                snapshot = refreshed,
-                apps = apps,
-                hasUsageStatsAccess = perms.hasUsageStatsAccess,
-                protectedPackages = protectedPkgs,
-                bloatwareBackups = latestBloatwareBackups,
-                hasTweakBackup = latestHasTweakBackup,
-                existingNetwork = _uiState.value.modules.networkDiagnostics,
-                existingSaf = _uiState.value.modules.safJunkSummary,
-            )
+                val updatedModules = runCatching {
+                    coordinator.buildModulesState(
+                        snapshot = refreshed,
+                        apps = apps,
+                        hasUsageStatsAccess = perms.hasUsageStatsAccess,
+                        protectedPackages = protectedPkgs,
+                        bloatwareBackups = latestBloatwareBackups,
+                        hasTweakBackup = latestHasTweakBackup,
+                        existingNetwork = _uiState.value.modules.networkDiagnostics,
+                        existingSaf = _uiState.value.modules.safJunkSummary,
+                    )
+                }.getOrElse { _uiState.value.modules }
 
             _uiState.update { state ->
                 val updatedQueue = if (pending == HandoffType.CLOSE_QUEUE_APP && state.closeAppsQueue.isActive) {
@@ -1711,6 +2709,11 @@ class RescueViewModel(application: Application) : AndroidViewModel(application) 
                     pendingHandoff = null,
                     liveAnnouncement = UiText.Resource(R.string.delta_visited_system),
                 )
+            }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _uiState.update { it.copy(pendingHandoff = null) }
             }
         }
     }

@@ -39,6 +39,7 @@ import com.example.domain.model.UserSymptom
 import com.example.feature.apps.AppsScreen
 import com.example.feature.bloatware.BloatwareScreen
 import com.example.feature.deepscan.DeepScanScreen
+import com.example.feature.details.DetailsScreen
 import com.example.feature.history.HistoryScreen
 import com.example.feature.home.HomeScreen
 import com.example.feature.network.NetworkScreen
@@ -53,6 +54,7 @@ import com.example.feature.tweaks.TweaksScreen
 
 object TvRoutes {
     const val HOME = "home"
+    const val DETAILS = "details"
     const val RESCUE = "rescue"
     const val DEEP_SCAN = "deep_scan"
     const val APPS = "apps"
@@ -93,6 +95,12 @@ fun TvNavGraph(
         }
     }
 
+    fun navigateFromDetails(route: String) {
+        navController.navigate(route) {
+            launchSingleTop = true
+        }
+    }
+
     fun navigateToRescue() {
         navController.navigate(TvRoutes.RESCUE) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -109,15 +117,19 @@ fun TvNavGraph(
         try {
             when (currentRoute) {
                 TvRoutes.HOME -> {
-                    // On home, back exits to TV home screen cleanly without re-entering BackHandler
                     resolvedActivity?.finish()
                 }
+                TvRoutes.DETAILS -> {
+                    navController.popBackStack(TvRoutes.HOME, inclusive = false)
+                }
                 TvRoutes.RESCUE -> {
-                    // Back from rescue returns to home
+                    viewModel.setFeedbackNotice(R.string.home_returned_done)
                     navController.popBackStack(TvRoutes.HOME, inclusive = false)
                 }
                 else -> {
-                    navController.popBackStack(TvRoutes.HOME, inclusive = false)
+                    if (!navController.popBackStack()) {
+                        navController.popBackStack(TvRoutes.HOME, inclusive = false)
+                    }
                 }
             }
         } finally {
@@ -170,71 +182,42 @@ fun TvNavGraph(
                     composable(TvRoutes.HOME) {
                         HomeScreen(
                             uiState = uiState,
-                            onStartRescue = { symptom: UserSymptom ->
-                                viewModel.startRescue(symptom)
-                                navigateToRescue()
-                            },
-                            onStartCloseAppsQueue = {
-                                viewModel.startCloseAppsQueue()
-                                navigateTopLevel(TvRoutes.APPS)
-                            },
-                            onOpenApps = {
-                                viewModel.prepareActiveAppsView(preferActiveFilter = false)
-                                navigateTopLevel(TvRoutes.APPS)
-                            },
-                            onOpenActiveApps = {
-                                viewModel.prepareActiveAppsView(preferActiveFilter = true)
-                                navigateTopLevel(TvRoutes.APPS)
-                            },
-                            onRamClear = {
-                                viewModel.closeBackgroundAppsStandalone {
-                                    if (navController.currentBackStackEntry?.destination?.route == TvRoutes.HOME) {
-                                        navigateToRescue()
-                                    }
-                                }
-                            },
-                            onOpenCacheStorage = {
-                                navigateTopLevel(TvRoutes.STORAGE)
-                            },
-                            onCacheClean = {
-                                viewModel.cleanOwnCacheStandalone {
-                                    if (navController.currentBackStackEntry?.destination?.route == TvRoutes.HOME) {
-                                        navigateTopLevel(TvRoutes.STORAGE)
-                                    }
-                                }
-                            },
-                            onOpenDeepScan = {
-                                viewModel.startDeepScan()
-                                navigateTopLevel(TvRoutes.DEEP_SCAN)
-                            },
-                            onOpenRestartGuide = {
-                                navigateTopLevel(TvRoutes.RESTART)
-                            },
-                            onOpenNetwork = {
-                                navigateTopLevel(TvRoutes.NETWORK)
-                            },
-                            onOpenTweaks = {
-                                navigateTopLevel(TvRoutes.TWEAKS)
-                            },
-                            onOpenBloatware = {
-                                navigateTopLevel(TvRoutes.BLOATWARE)
+                            onCleanNow = viewModel::runQuickClean,
+                            onOpenDetails = {
+                                navigateTopLevel(TvRoutes.DETAILS)
                             },
                             onOpenAccessibilitySetup = {
+                                viewModel.openAccessibilitySettings(resolvedActivity)
+                            },
+                            onDismissFeedback = viewModel::clearFeedbackMessage,
+                        )
+                    }
+
+                    composable(TvRoutes.DETAILS) {
+                        DetailsScreen(
+                            uiState = uiState,
+                            onOpenApps = {
+                                viewModel.prepareActiveAppsView(preferActiveFilter = false)
+                                navigateFromDetails(TvRoutes.APPS)
+                            },
+                            onOpenStorage = { navigateFromDetails(TvRoutes.STORAGE) },
+                            onOpenDeepScan = {
+                                viewModel.startDeepScan()
+                                navigateFromDetails(TvRoutes.DEEP_SCAN)
+                            },
+                            onOpenNetwork = { navigateFromDetails(TvRoutes.NETWORK) },
+                            onOpenTweaks = { navigateFromDetails(TvRoutes.TWEAKS) },
+                            onOpenBloatware = { navigateFromDetails(TvRoutes.BLOATWARE) },
+                            onOpenHistory = { navigateFromDetails(TvRoutes.HISTORY) },
+                            onOpenRestart = { navigateFromDetails(TvRoutes.RESTART) },
+                            onOpenAccessibilitySetup = {
                                 if (uiState.accessibilityDisclosureAccepted) {
-                                    navigateTopLevel(TvRoutes.ACCESSIBILITY_SETUP)
+                                    navigateFromDetails(TvRoutes.ACCESSIBILITY_SETUP)
                                 } else {
-                                    navigateTopLevel(TvRoutes.ACCESSIBILITY_DISCLOSURE)
+                                    navigateFromDetails(TvRoutes.ACCESSIBILITY_DISCLOSURE)
                                 }
                             },
-                            onOpenHistory = {
-                                navigateTopLevel(TvRoutes.HISTORY)
-                            },
-                            onOpenSettings = {
-                                navigateTopLevel(TvRoutes.SETTINGS)
-                            },
-                            onToggleLanguage = viewModel::toggleQuickLanguage,
-                            onRefreshTelemetry = viewModel::refreshTelemetry,
-                            onDismissFeedback = viewModel::clearFeedbackMessage,
+                            onOpenSettings = { navigateFromDetails(TvRoutes.SETTINGS) },
                         )
                     }
 
@@ -243,6 +226,7 @@ fun TvNavGraph(
                             uiState = uiState,
                             onCancelRescue = {
                                 viewModel.cancelRescue()
+                                viewModel.setFeedbackNotice(R.string.home_returned_cancelled)
                                 navController.popBackStack(TvRoutes.HOME, inclusive = false)
                             },
                             onRunAgain = {
@@ -278,6 +262,7 @@ fun TvNavGraph(
                                     activity = resolvedActivity,
                                     sessionKey = sessionKey,
                                     onNavigateHome = {
+                                        viewModel.setFeedbackNotice(R.string.home_returned_done)
                                         navController.popBackStack(TvRoutes.HOME, inclusive = false)
                                     },
                                 )
@@ -585,12 +570,13 @@ fun TvNavGraph(
 
 @Composable
 private fun screenTitleForRoute(route: String): String = when (route) {
-    TvRoutes.DEEP_SCAN -> stringResource(R.string.nav_deep_scan)
+    TvRoutes.DETAILS -> stringResource(R.string.details_screen_title)
+    TvRoutes.DEEP_SCAN -> stringResource(R.string.details_row_audit_title)
     TvRoutes.APPS -> stringResource(R.string.nav_apps)
     TvRoutes.STORAGE -> stringResource(R.string.nav_storage)
     TvRoutes.NETWORK -> stringResource(R.string.nav_network)
-    TvRoutes.TWEAKS -> stringResource(R.string.nav_tweaks)
-    TvRoutes.BLOATWARE -> stringResource(R.string.nav_bloatware)
+    TvRoutes.TWEAKS -> stringResource(R.string.details_row_tweaks_title)
+    TvRoutes.BLOATWARE -> stringResource(R.string.details_row_bloatware_title)
     TvRoutes.ACCESSIBILITY_DISCLOSURE -> stringResource(R.string.a11y_disclosure_title)
     TvRoutes.ACCESSIBILITY_SETUP -> stringResource(R.string.nav_accessibility_setup)
     TvRoutes.RESTART -> stringResource(R.string.nav_restart)

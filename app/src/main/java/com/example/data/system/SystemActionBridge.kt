@@ -1,8 +1,11 @@
 package com.example.data.system
 
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.AppOpsManager
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,7 +14,6 @@ import android.os.Build
 import android.os.Environment
 import android.os.Process
 import android.os.storage.StorageManager
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import com.example.service.MaintenanceAccessibilityService
@@ -28,30 +30,192 @@ enum class UsageAccessLaunchOutcome {
     UNAVAILABLE,
 }
 
+enum class IntentLaunchResult {
+    LAUNCHED,
+    NO_HANDLER,
+    BLOCKED,
+    FAILED,
+}
+
+enum class AccessibilitySettingsLaunchOutcome {
+    OPENED_ACCESSIBILITY,
+    OPENED_ACCESSIBILITY_NO_SERVICE_LIST,
+    OPENED_SETTINGS_FALLBACK,
+    NO_HANDLER,
+    BLOCKED,
+    FAILED,
+}
+
+data class AccessibilitySettingsLaunchResult(
+    val outcome: AccessibilitySettingsLaunchOutcome,
+    val detail: String? = null,
+)
+
 class SystemActionBridge(private val context: Context) {
 
-    fun isAccessibilityServiceEnabled(): Boolean {
+    fun launchIntentDetailed(activity: Activity?, intent: Intent): Pair<IntentLaunchResult, String?> {
+        return try {
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+            }
+            IntentLaunchResult.LAUNCHED to null
+        } catch (e: ActivityNotFoundException) {
+            IntentLaunchResult.NO_HANDLER to (e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+        } catch (e: SecurityException) {
+            IntentLaunchResult.BLOCKED to (e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+        } catch (t: Throwable) {
+            val detail = listOfNotNull(
+                t.javaClass.simpleName,
+                t.message?.takeIf { it.isNotBlank() },
+            ).joinToString(": ")
+            IntentLaunchResult.FAILED to detail
+        }
+    }
+
+    fun launchIntent(activity: Activity?, intent: Intent): IntentLaunchResult =
+        launchIntentDetailed(activity, intent).first
+
+    /**
+     * Resolves TV Rescue's real AccessibilityService [ComponentName] from the manifest, falling
+     * back to the runtime `packageName` + [MaintenanceAccessibilityService] class name.
+     */
+    fun expectedAccessibilityComponentName(): ComponentName {
+        val fallback = ComponentName(context.packageName, MaintenanceAccessibilityService::class.java.name)
+        return runCatching {
+            val queryIntent = Intent(AccessibilityService.SERVICE_INTERFACE).setPackage(context.packageName)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.queryIntentServices(queryIntent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryIntentServices(queryIntent, 0)
+            }
+            val exact = resolved.firstOrNull {
+                it.serviceInfo?.name == MaintenanceAccessibilityService::class.java.name
+            }?.serviceInfo
+            val target = exact ?: resolved.firstOrNull()?.serviceInfo
+            if (target != null && !target.packageName.isNullOrBlank() && !target.name.isNullOrBlank()) {
+                ComponentName(target.packageName, target.name)
+            } else {
+                fallback
+            }
+        }.getOrDefault(fallback)
+    }
+
+    fun isAccessibilityServiceRegisteredInSystem(): Boolean {
+        val expected = expectedAccessibilityComponentName()
         return try {
             val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager ?: return false
-            val enabled = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-            val expectedName = MaintenanceAccessibilityService::class.java.name
-            enabled.any { info ->
-                val svc = info.resolveInfo?.serviceInfo ?: return@any false
-                svc.packageName == context.packageName && svc.name == expectedName
-            }
+            val installed = am.getInstalledAccessibilityServiceList().orEmpty()
+            installed.any { matchesAccessibilityComponent(it, expected) }
         } catch (_: Throwable) {
             false
         }
     }
 
-    fun openAccessibilitySettings(activity: Activity?): Boolean =
-        launchFirstResolvable(
+    fun isAccessibilityServiceEnabled(): Boolean {
+        val expected = expectedAccessibilityComponentName()
+        return try {
+            val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            val enabledByManager = am
+                ?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                .orEmpty()
+                .any { matchesAccessibilityComponent(it, expected) }
+            if (enabledByManager) return true
+
+            // Fallback to Settings.Secure in case AccessibilityManager lags right after returning from Settings
+            val raw = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            ).orEmpty()
+            raw.split(':')
+                .mapNotNull { entry -> ComponentName.unflattenFromString(entry.trim()) }
+                .any { componentMatches(it, expected) }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun matchesAccessibilityComponent(info: AccessibilityServiceInfo, expected: ComponentName): Boolean {
+        val svcInfo = info.resolveInfo?.serviceInfo
+        if (svcInfo != null && !svcInfo.packageName.isNullOrBlank() && !svcInfo.name.isNullOrBlank()) {
+            if (componentMatches(ComponentName(svcInfo.packageName, svcInfo.name), expected)) {
+                return true
+            }
+        }
+        val byId = runCatching { ComponentName.unflattenFromString(info.id) }.getOrNull()
+        return byId != null && componentMatches(byId, expected)
+    }
+
+    private fun componentMatches(actual: ComponentName, expected: ComponentName): Boolean {
+        if (!actual.packageName.equals(expected.packageName, ignoreCase = false)) return false
+        val actualClass = if (actual.className.startsWith(".")) {
+            "${actual.packageName}${actual.className}"
+        } else {
+            actual.className
+        }
+        val expectedClass = if (expected.className.startsWith(".")) {
+            "${expected.packageName}${expected.className}"
+        } else {
+            expected.className
+        }
+        return actualClass == expectedClass
+    }
+
+    fun openAccessibilitySettingsDetailed(activity: Activity?): AccessibilitySettingsLaunchResult {
+        val (a11yResult, a11yDetail) = launchIntentDetailed(
             activity,
-            listOf(
-                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                Intent(Settings.ACTION_SETTINGS),
-            ),
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
         )
+        if (a11yResult == IntentLaunchResult.LAUNCHED) {
+            return if (isAccessibilityServiceRegisteredInSystem()) {
+                AccessibilitySettingsLaunchResult(AccessibilitySettingsLaunchOutcome.OPENED_ACCESSIBILITY)
+            } else {
+                AccessibilitySettingsLaunchResult(
+                    outcome = AccessibilitySettingsLaunchOutcome.OPENED_ACCESSIBILITY_NO_SERVICE_LIST,
+                    detail = expectedAccessibilityComponentName().flattenToString(),
+                )
+            }
+        }
+
+        val (fallbackResult, fallbackDetail) = launchIntentDetailed(
+            activity,
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        if (fallbackResult == IntentLaunchResult.LAUNCHED) {
+            return AccessibilitySettingsLaunchResult(
+                outcome = AccessibilitySettingsLaunchOutcome.OPENED_SETTINGS_FALLBACK,
+                detail = a11yDetail ?: a11yResult.name,
+            )
+        }
+
+        val outcome = when (a11yResult) {
+            IntentLaunchResult.NO_HANDLER -> AccessibilitySettingsLaunchOutcome.NO_HANDLER
+            IntentLaunchResult.BLOCKED -> AccessibilitySettingsLaunchOutcome.BLOCKED
+            else -> AccessibilitySettingsLaunchOutcome.FAILED
+        }
+        return AccessibilitySettingsLaunchResult(
+            outcome = outcome,
+            detail = a11yDetail ?: fallbackDetail ?: a11yResult.name,
+        )
+    }
+
+    fun openAccessibilitySettingsWithResult(activity: Activity?): IntentLaunchResult {
+        return when (openAccessibilitySettingsDetailed(activity).outcome) {
+            AccessibilitySettingsLaunchOutcome.OPENED_ACCESSIBILITY,
+            AccessibilitySettingsLaunchOutcome.OPENED_ACCESSIBILITY_NO_SERVICE_LIST,
+            AccessibilitySettingsLaunchOutcome.OPENED_SETTINGS_FALLBACK,
+            -> IntentLaunchResult.LAUNCHED
+            AccessibilitySettingsLaunchOutcome.NO_HANDLER -> IntentLaunchResult.NO_HANDLER
+            AccessibilitySettingsLaunchOutcome.BLOCKED -> IntentLaunchResult.BLOCKED
+            AccessibilitySettingsLaunchOutcome.FAILED -> IntentLaunchResult.FAILED
+        }
+    }
+
+    fun openAccessibilitySettings(activity: Activity?): Boolean =
+        openAccessibilitySettingsWithResult(activity) == IntentLaunchResult.LAUNCHED
 
     @Suppress("DEPRECATION")
     fun hasUsageStatsAccess(): Boolean {
@@ -82,50 +246,21 @@ class SystemActionBridge(private val context: Context) {
         openUsageAccessSettingsWithFallback(activity) != UsageAccessLaunchOutcome.UNAVAILABLE
 
     fun openUsageAccessSettingsWithFallback(activity: Activity?): UsageAccessLaunchOutcome {
-        val usageIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-        val hasPrimary = runCatching { usageIntent.resolveActivity(context.packageManager) != null }
-            .getOrDefault(false)
-        if (hasPrimary) {
-            try {
-                if (activity != null) {
-                    activity.startActivity(usageIntent)
-                } else {
-                    usageIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(usageIntent)
-                }
-                return UsageAccessLaunchOutcome.OPENED_USAGE_ACCESS
-            } catch (_: ActivityNotFoundException) {
-                // Fall through to Application Settings when TV firmware hides Usage Access
-            } catch (_: SecurityException) {
-                // Fall through to Application Settings
-            }
+        if (launchIntent(activity, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) == IntentLaunchResult.LAUNCHED) {
+            return UsageAccessLaunchOutcome.OPENED_USAGE_ACCESS
         }
-
-        val appSettingsIntent = Intent(Settings.ACTION_APPLICATION_SETTINGS)
-        val hasAppSettings = runCatching { appSettingsIntent.resolveActivity(context.packageManager) != null }
-            .getOrDefault(false)
-        if (hasAppSettings) {
-            try {
-                if (activity != null) {
-                    activity.startActivity(appSettingsIntent)
-                } else {
-                    appSettingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(appSettingsIntent)
-                }
-                return UsageAccessLaunchOutcome.FELL_BACK_TO_APP_SETTINGS
-            } catch (_: ActivityNotFoundException) {
-                // Continue to generic settings fallback
-            } catch (_: SecurityException) {
-                // Continue
-            }
+        if (launchIntent(activity, Intent(Settings.ACTION_APPLICATION_SETTINGS)) == IntentLaunchResult.LAUNCHED) {
+            return UsageAccessLaunchOutcome.FELL_BACK_TO_APP_SETTINGS
         }
-
-        return if (launchSafely(activity, Intent(Settings.ACTION_SETTINGS))) {
+        return if (launchIntent(activity, Intent(Settings.ACTION_SETTINGS)) == IntentLaunchResult.LAUNCHED) {
             UsageAccessLaunchOutcome.FELL_BACK_TO_APP_SETTINGS
         } else {
             UsageAccessLaunchOutcome.UNAVAILABLE
         }
     }
+
+    fun openUsageAccessSettingsWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(activity, usageAccessCandidates())
 
     /**
      * Routes directly to Android TV's Internal Storage / Apps Settings (where Cached Data and
@@ -134,6 +269,9 @@ class SystemActionBridge(private val context: Context) {
     fun canOfferStorageSettings(): Boolean = firstResolvable(storageSettingsCandidates()) != null
 
     fun buildStorageSettingsIntent(): Intent? = firstResolvable(storageSettingsCandidates())
+
+    fun openStorageSettingsWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(activity, storageSettingsCandidates())
 
     fun canResolveAppDetails(packageName: String): Boolean {
         return try {
@@ -147,38 +285,53 @@ class SystemActionBridge(private val context: Context) {
         }
     }
 
-    fun openAppDetails(activity: Activity?, packageName: String): Boolean {
+    fun openAppDetailsWithResult(activity: Activity?, packageName: String): IntentLaunchResult {
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:$packageName"),
         )
-        return launchSafely(activity, intent)
+        return launchIntent(activity, intent)
     }
+
+    fun openAppDetails(activity: Activity?, packageName: String): Boolean =
+        openAppDetailsWithResult(activity, packageName) == IntentLaunchResult.LAUNCHED
 
     fun canResolveAllAppsSettings(): Boolean = firstResolvable(allAppsSettingsCandidates()) != null
 
+    fun openAllAppsSettingsWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(activity, allAppsSettingsCandidates())
+
     fun openAllAppsSettings(activity: Activity?): Boolean =
-        launchFirstResolvable(activity, allAppsSettingsCandidates())
+        openAllAppsSettingsWithResult(activity) == IntentLaunchResult.LAUNCHED
 
     fun canResolveTvSettings(): Boolean = firstResolvable(tvSettingsCandidates()) != null
 
+    fun openDeviceSettingsForRestartOrUpdateWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(activity, tvRestartCandidates())
+
     fun openDeviceSettingsForRestartOrUpdate(activity: Activity?): Boolean =
-        launchFirstResolvable(activity, tvRestartCandidates())
+        openDeviceSettingsForRestartOrUpdateWithResult(activity) == IntentLaunchResult.LAUNCHED
+
+    fun executeConfirmedRestartWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(activity, tvRestartCandidates())
 
     fun executeConfirmedRestart(activity: Activity?): RestartExecutionOutcome =
-        if (launchFirstResolvable(activity, tvRestartCandidates())) {
+        if (executeConfirmedRestartWithResult(activity) == IntentLaunchResult.LAUNCHED) {
             RestartExecutionOutcome.OPENED_SYSTEM_RESTART_UI
         } else {
             RestartExecutionOutcome.UNAVAILABLE
         }
 
-    fun launchUninstallPrompt(activity: Activity?, packageName: String): Boolean {
+    fun launchUninstallPromptWithResult(activity: Activity?, packageName: String): IntentLaunchResult {
         val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName"))
-        return launchSafely(activity, intent)
+        return launchIntent(activity, intent)
     }
 
-    fun openDeveloperOptions(activity: Activity?): Boolean =
-        launchFirstResolvable(
+    fun launchUninstallPrompt(activity: Activity?, packageName: String): Boolean =
+        launchUninstallPromptWithResult(activity, packageName) == IntentLaunchResult.LAUNCHED
+
+    fun openDeveloperOptionsWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(
             activity,
             listOf(
                 Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
@@ -187,8 +340,11 @@ class SystemActionBridge(private val context: Context) {
             ),
         )
 
-    fun openNetworkSettings(activity: Activity?): Boolean =
-        launchFirstResolvable(
+    fun openDeveloperOptions(activity: Activity?): Boolean =
+        openDeveloperOptionsWithResult(activity) == IntentLaunchResult.LAUNCHED
+
+    fun openNetworkSettingsWithResult(activity: Activity?): IntentLaunchResult =
+        launchFirstWithResult(
             activity,
             listOf(
                 Intent(Settings.ACTION_WIFI_SETTINGS),
@@ -197,18 +353,30 @@ class SystemActionBridge(private val context: Context) {
             ),
         )
 
-    fun launchAppByPackage(activity: Activity?, packageName: String): Boolean {
+    fun openNetworkSettings(activity: Activity?): Boolean =
+        openNetworkSettingsWithResult(activity) == IntentLaunchResult.LAUNCHED
+
+    fun launchAppByPackageWithResult(activity: Activity?, packageName: String): IntentLaunchResult {
         val pm = context.packageManager
         val leanback = runCatching { pm.getLeanbackLaunchIntentForPackage(packageName) }.getOrNull()
         val normal = runCatching { pm.getLaunchIntentForPackage(packageName) }.getOrNull()
-        val intent = leanback ?: normal ?: return false
-        return launchSafely(activity, intent)
+        val intent = leanback ?: normal ?: return IntentLaunchResult.NO_HANDLER
+        return launchIntent(activity, intent)
     }
+
+    fun launchAppByPackage(activity: Activity?, packageName: String): Boolean =
+        launchAppByPackageWithResult(activity, packageName) == IntentLaunchResult.LAUNCHED
 
     fun canResolvePlayStoreUpdates(): Boolean = firstResolvable(playStoreCandidates()) != null
 
+    fun openPlayStoreUpdatesWithResult(activity: Activity?): IntentLaunchResult {
+        val candidates = playStoreCandidates()
+        if (candidates.isEmpty()) return IntentLaunchResult.NO_HANDLER
+        return launchFirstWithResult(activity, candidates)
+    }
+
     fun openPlayStoreUpdates(activity: Activity?): Boolean =
-        launchFirstResolvable(activity, playStoreCandidates())
+        openPlayStoreUpdatesWithResult(activity) == IntentLaunchResult.LAUNCHED
 
     private fun usageAccessCandidates(): List<Intent> = listOf(
         Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
@@ -261,29 +429,17 @@ class SystemActionBridge(private val context: Context) {
         }
     }
 
-    private fun launchFirstResolvable(activity: Activity?, intents: List<Intent>): Boolean {
+    private fun launchFirstWithResult(activity: Activity?, intents: List<Intent>): IntentLaunchResult {
+        var worstFailure = IntentLaunchResult.NO_HANDLER
         for (intent in intents) {
-            if (launchSafely(activity, intent)) return true
-        }
-        return false
-    }
-
-    private fun launchSafely(activity: Activity?, intent: Intent): Boolean {
-        return try {
-            if (intent.resolveActivity(context.packageManager) == null) {
-                false
-            } else if (activity != null) {
-                activity.startActivity(intent)
-                true
-            } else {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-                true
+            val result = launchIntent(activity, intent)
+            if (result == IntentLaunchResult.LAUNCHED) return IntentLaunchResult.LAUNCHED
+            if (result == IntentLaunchResult.BLOCKED) {
+                worstFailure = IntentLaunchResult.BLOCKED
+            } else if (result == IntentLaunchResult.FAILED && worstFailure == IntentLaunchResult.NO_HANDLER) {
+                worstFailure = IntentLaunchResult.FAILED
             }
-        } catch (_: SecurityException) {
-            false
-        } catch (_: Throwable) {
-            false
         }
+        return worstFailure
     }
 }

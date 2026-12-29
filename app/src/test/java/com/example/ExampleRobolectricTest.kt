@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.os.Looper
 import android.os.storage.StorageManager
 import android.provider.Settings
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.runtime.collectAsState
@@ -32,6 +33,7 @@ import androidx.room.Room
 import com.egyphs.tvrescue.R
 import com.example.data.local.db.LocalMaintenanceRepository
 import com.example.data.local.db.TvRescueDatabase
+import com.example.data.system.AccessibilitySettingsLaunchOutcome
 import com.example.data.system.AndroidDeviceTelemetryAdapter
 import com.example.data.system.OwnCacheCleaner
 import com.example.data.system.SystemActionBridge
@@ -43,6 +45,7 @@ import com.example.domain.action.ProtectedAppsPolicy
 import com.example.domain.model.ActionProvenance
 import com.example.domain.model.ActionState
 import com.example.domain.model.AnimationScaleOption
+import com.example.domain.model.AppActivityStatus
 import com.example.domain.model.AppCandidate
 import com.example.domain.model.AppCategory
 import com.example.domain.model.AppFilter
@@ -55,10 +58,17 @@ import com.example.domain.model.DeviceSnapshot
 import com.example.domain.model.DnsServerProbe
 import com.example.domain.model.HandoffType
 import com.example.domain.model.KernelMemoryAudit
+import com.example.domain.model.MaintenanceActionResult
+import com.example.domain.model.MaintenanceActionType
 import com.example.domain.model.MaintenanceModulesState
 import com.example.domain.model.NetworkDiagnostics
+import com.example.domain.model.QuickCleanAppDiagnostic
+import com.example.domain.model.QuickCleanAppOutcomeStatus
 import com.example.domain.model.RescueCoreState
+import com.example.domain.model.RescueDelta
 import com.example.domain.model.RescueOutcomeType
+import com.example.service.ActionEngine
+import com.example.service.ActionExecutionOutcome
 import com.example.domain.model.RescueProgressState
 import com.example.domain.model.RescueResult
 import com.example.domain.model.RescueStepState
@@ -74,6 +84,7 @@ import com.example.domain.model.UserSymptom
 import com.example.feature.apps.AppsScreen
 import com.example.feature.bloatware.BloatwareScreen
 import com.example.feature.deepscan.DeepScanScreen
+import com.example.feature.details.DetailsScreen
 import com.example.feature.home.HomeScreen
 import com.example.feature.network.NetworkScreen
 import com.example.feature.rescue.RescueScreen
@@ -90,6 +101,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -202,6 +215,7 @@ class ExampleRobolectricTest {
             IntentFilter(Settings.ACTION_SETTINGS).apply { addCategory("android.intent.category.DEFAULT") },
         )
 
+        Shadows.shadowOf(app).checkActivities(true)
         val bridge = SystemActionBridge(app)
         assertFalse(bridge.openAppDetails(null, "com.nonexistent.tv.package"))
         assertFalse(bridge.canResolvePlayStoreUpdates())
@@ -215,123 +229,80 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `home screen symmetrical layout removes duplicate begin cta console and learn while routing deep scan cleanly`() {
-        var startedSymptom: UserSymptom? = null
-        var startedCloseQueue = false
-        var openedApps = false
-        var openedActiveApps = false
-        var ramCleared = false
-        var cacheCleaned = false
-        var openedCacheStorage = false
-        var openedDeepScan = false
-        var openedRestart = false
-        var openedHistory = false
-        var openedSettings = false
-        var toggledLang = false
+    fun `home screen single surface shows memory in use clean now details and accessibility prompt without clutter`() {
+        var cleanedNow = false
+        var openedDetails = false
+        var openedA11y = false
+
+        val stateHolder = mutableStateOf(
+            RescueUiState(
+                snapshot = DeviceSnapshot(
+                    capturedAtMillis = 1000L,
+                    memoryAvailableBytes = 960L * 1024 * 1024,
+                    memoryTotalBytes = 2048L * 1024 * 1024,
+                    memoryLowThresholdBytes = 240L * 1024 * 1024,
+                    isLowMemoryFlag = false,
+                    isLowRamDevice = true,
+                    storageAvailableBytes = 4200L * 1024 * 1024,
+                    storageTotalBytes = 8192L * 1024 * 1024,
+                    allocatableCacheBytes = null,
+                    ownCacheBytes = 0L,
+                    capabilityMode = CapabilityMode.STANDARD_TV,
+                    canLaunchAllCacheClear = false,
+                    canLaunchStorageSettings = true,
+                    thermalStatus = ThermalStatusBand.COOL,
+                ),
+                permissionsStatus = SystemPermissionsStatus(
+                    hasUsageStatsAccess = false,
+                    hasAccessibilityService = false,
+                ),
+            )
+        )
 
         composeRule.setContent {
             TvRescueTheme {
                 HomeScreen(
-                    uiState = RescueUiState(
-                        snapshot = DeviceSnapshot(
-                            capturedAtMillis = 1000L,
-                            memoryAvailableBytes = 960L * 1024 * 1024,
-                            memoryTotalBytes = 2048L * 1024 * 1024,
-                            memoryLowThresholdBytes = 240L * 1024 * 1024,
-                            isLowMemoryFlag = false,
-                            isLowRamDevice = true,
-                            storageAvailableBytes = 4200L * 1024 * 1024,
-                            storageTotalBytes = 8192L * 1024 * 1024,
-                            allocatableCacheBytes = null,
-                            ownCacheBytes = 0L,
-                            capabilityMode = CapabilityMode.STANDARD_TV,
-                            canLaunchAllCacheClear = false,
-                            canLaunchStorageSettings = true,
-                            thermalStatus = ThermalStatusBand.COOL,
-                        ),
-                        candidateApps = listOf(
-                            AppCandidate("com.a", "App A", AppCategory.STREAMING, false, 1L, true, isLikelyActive = false, isNotForceStopped = true),
-                            AppCandidate("com.b", "App B", AppCategory.STREAMING, false, 1L, true, isLikelyActive = false, isNotForceStopped = true),
-                        ),
-                        permissionsStatus = SystemPermissionsStatus(hasUsageStatsAccess = false),
-                    ),
-                    onStartRescue = { symptom -> startedSymptom = symptom },
-                    onStartCloseAppsQueue = { startedCloseQueue = true },
-                    onOpenApps = { openedApps = true },
-                    onOpenActiveApps = { openedActiveApps = true },
-                    onRamClear = { ramCleared = true },
-                    onOpenCacheStorage = { openedCacheStorage = true },
-                    onCacheClean = { cacheCleaned = true },
-                    onOpenDeepScan = { openedDeepScan = true },
-                    onOpenRestartGuide = { openedRestart = true },
-                    onOpenHistory = { openedHistory = true },
-                    onOpenSettings = { openedSettings = true },
-                    onToggleLanguage = { toggledLang = true },
+                    uiState = stateHolder.value,
+                    onCleanNow = { cleanedNow = true },
+                    onOpenDetails = { openedDetails = true },
+                    onOpenAccessibilitySetup = { openedA11y = true },
                 )
             }
         }
 
-        // Corner HUD & top header badges/icons (health, standard tier, refresh, standalone language) are removed
+        // Clutter removed from Home
         composeRule.onNodeWithTag("home_hud_telemetry").assertDoesNotExist()
         composeRule.onNodeWithTag("home_health_score_badge").assertDoesNotExist()
         composeRule.onNodeWithTag("home_tier_badge").assertDoesNotExist()
         composeRule.onNodeWithTag("refresh_telemetry_button").assertDoesNotExist()
         composeRule.onNodeWithTag("language_quick_toggle").assertDoesNotExist()
-        composeRule.onNodeWithText("2 Unstopped · Usage Off").assertIsDisplayed()
-        composeRule.onNodeWithTag("rescue_my_tv_button").assertDoesNotExist()
-        composeRule.onNodeWithTag("system_log_toggle_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("nav_menu_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("home_wing_ram").assertDoesNotExist()
+        composeRule.onNodeWithTag("home_wing_cache").assertDoesNotExist()
+        composeRule.onNodeWithTag("home_wing_apps").assertDoesNotExist()
+        composeRule.onNodeWithTag("home_wing_scan").assertDoesNotExist()
+        composeRule.onNodeWithTag("home_play_orb_button").assertDoesNotExist()
 
-        composeRule.onNodeWithTag("home_wing_ram").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithTag("home_wing_cache").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithTag("home_wing_apps").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithTag("home_wing_scan").assertIsDisplayed().performTouchInput { click() }
-
-        composeRule.waitForIdle()
-        assertTrue(ramCleared)
-        assertTrue(cacheCleaned)
-        assertTrue(openedActiveApps)
-        assertTrue(openedDeepScan)
-        assertEquals(null, startedSymptom)
-
-        // Single glowing Play orb triggers Rescue
-        composeRule.onNodeWithTag("home_play_orb_button").assertIsDisplayed().performTouchInput { click() }
-        composeRule.waitForIdle()
-        assertEquals(UserSymptom.SLOW_TV, startedSymptom)
-
-        // Hamburger menu houses Language, Settings, and all modules — never Learn
-        composeRule.onNodeWithTag("nav_menu_button").assertIsDisplayed().performTouchInput { click() }
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("nav_learn").assertDoesNotExist()
-        composeRule.onNodeWithTag("language_quick_toggle").assertIsDisplayed().performTouchInput { click() }
+        // Single surface: memory readout + thin bar + Clean now + Details + 1-step Accessibility
+        composeRule.onNodeWithText("Memory in use").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_ram_readout").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_ram_usage_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_clean_now_button").assertIsDisplayed().performTouchInput { click() }
+        composeRule.onNodeWithTag("home_details_button").assertIsDisplayed().performTouchInput { click() }
+        composeRule.onNodeWithTag("home_accessibility_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_accessibility_button").assertIsDisplayed().performTouchInput { click() }
         composeRule.waitForIdle()
 
-        openedDeepScan = false
-        composeRule.onNodeWithTag("nav_menu_button").performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_deep_scan").assertIsDisplayed().performTouchInput { click() }
-        composeRule.waitForIdle()
-        assertTrue(openedDeepScan)
+        assertTrue(cleanedNow)
+        assertTrue(openedDetails)
+        assertTrue(openedA11y)
 
-        composeRule.onNodeWithTag("nav_menu_button").performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_apps").assertIsDisplayed().performTouchInput { click() }
+        // When Accessibility is enabled, the prompt disappears
+        stateHolder.value = stateHolder.value.copy(
+            permissionsStatus = SystemPermissionsStatus(hasAccessibilityService = true),
+        )
         composeRule.waitForIdle()
-        assertTrue(openedApps)
-        assertFalse(startedCloseQueue)
-
-        composeRule.onNodeWithTag("nav_menu_button").performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_storage").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_menu_button").performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_restart").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_menu_button").performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_history").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_menu_button").performTouchInput { click() }
-        composeRule.onNodeWithTag("nav_settings").assertIsDisplayed().performTouchInput { click() }
-        composeRule.waitForIdle()
-
-        assertTrue(toggledLang)
-        assertTrue(openedSettings)
-        assertTrue(openedCacheStorage)
-        assertTrue(openedRestart)
-        assertTrue(openedHistory)
+        composeRule.onNodeWithTag("home_accessibility_strip").assertDoesNotExist()
     }
 
     @Test
@@ -980,6 +951,14 @@ class ExampleRobolectricTest {
         registerApp("org.videolan.vlc", "VLC", 0, android.content.pm.ApplicationInfo.CATEGORY_VIDEO)
 
         val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        Shadows.shadowOf(am).setMemoryInfo(
+            ActivityManager.MemoryInfo().apply {
+                totalMem = 3072L * 1024 * 1024
+                availMem = 1200L * 1024 * 1024
+                threshold = 240L * 1024 * 1024
+                lowMemory = false
+            }
+        )
         Shadows.shadowOf(am).setProcesses(
             listOf(
                 ActivityManager.RunningAppProcessInfo("com.google.android.youtube.tv", 4100, arrayOf("com.google.android.youtube.tv")).apply {
@@ -1012,8 +991,11 @@ class ExampleRobolectricTest {
         }
         composeRule.waitForIdle()
 
-        // 1. Home "DEEP SCAN" wing routes directly to DeepScanScreen
-        composeRule.onNodeWithTag("home_wing_scan").assertIsDisplayed().performTouchInput { click() }
+        // 1. Open Details -> Hardware audit (DeepScanScreen) and verify Back returns to Details
+        composeRule.onNodeWithTag("home_details_button").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("details_list").assertIsDisplayed()
+        composeRule.onNodeWithTag("details_row_audit").assertIsDisplayed().performTouchInput { click() }
         val deepDeadline = System.currentTimeMillis() + 5000L
         while ((vm.uiState.value.isDeepScanning || vm.uiState.value.deepScanReport == null) &&
             System.currentTimeMillis() < deepDeadline
@@ -1025,14 +1007,16 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("deep_scan_score_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("nav_back").assertIsDisplayed().performTouchInput { click() }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("details_list").assertIsDisplayed()
 
-        // 2. Home "ACTIVE APPS" wing opens AppsScreen filtered to ACTIVE with Close All button visible
-        composeRule.onNodeWithTag("home_wing_apps").assertIsDisplayed().performTouchInput { click() }
+        // 2. Details -> Apps opens AppsScreen with all TV apps and filter controls
+        composeRule.onNodeWithTag("details_row_apps").assertIsDisplayed().performTouchInput { click() }
         mainLooper.idleFor(200, TimeUnit.MILLISECONDS)
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("app_filter_active").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
         assertEquals(AppFilter.ACTIVE, vm.uiState.value.appFilter)
-        composeRule.onNodeWithTag("app_filter_active").assertIsDisplayed()
         composeRule.onNodeWithTag("apps_close_bg_now_button").assertIsDisplayed()
         composeRule.onNodeWithTag("app_candidate_com.google.android.youtube.tv").assertIsDisplayed()
 
@@ -1065,38 +1049,139 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("result_return_home_button").assertIsDisplayed().performTouchInput { click() }
         composeRule.waitForIdle()
 
-        // 5. Home "CACHE CLEAN" wing navigates to StorageScreen on finish
-        composeRule.onNodeWithTag("home_wing_cache").assertIsDisplayed().performTouchInput { click() }
-        val cacheDeadline = System.currentTimeMillis() + 6000L
-        while (vm.uiState.value.isCacheCleaning && System.currentTimeMillis() < cacheDeadline) {
-            mainLooper.idleFor(80, TimeUnit.MILLISECONDS)
-            Thread.sleep(10)
-        }
+        // 5. Home -> Details -> Storage opens StorageScreen, then Back returns to Details -> Back returns to Home
+        composeRule.onNodeWithTag("home_details_button").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("details_row_storage").assertIsDisplayed().performTouchInput { click() }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("storage_clean_own_cache_button").assertIsDisplayed()
 
-        // 6. Navigate back home and click "RAM CLEAR" wing -> executes close & routes to RescueScreen
         composeRule.onNodeWithTag("nav_back").assertIsDisplayed().performTouchInput { click() }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("home_wing_ram").assertIsDisplayed().performTouchInput { click() }
+        composeRule.onNodeWithTag("details_list").assertIsDisplayed()
+        composeRule.onNodeWithTag("nav_back").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+
+        // 6. Accessibility OFF: Clean now must NOT pretend to clean; shows 1-step prompt & reason
+        vm.isAccessibilityEnabledOverrideForTest = false
+        val previousResult = vm.uiState.value.result
+        composeRule.onNodeWithTag("home_clean_now_button").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.quickCleanA11yPromptActive)
+        composeRule.onNodeWithTag("home_accessibility_strip").assertIsDisplayed()
+        composeRule.onNodeWithText("Turn on Accessibility to stop apps.", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(previousResult, vm.uiState.value.result)
+
+        // 7. Accessibility ON: freezes "before" RAM at press time, force-stops queue (skips blocked), shows real delta
+        val beforeMemAvail = 1200L * 1024 * 1024
+        val afterMemAvail = 1900L * 1024 * 1024
+        Shadows.shadowOf(am).setMemoryInfo(
+            ActivityManager.MemoryInfo().apply {
+                totalMem = 3072L * 1024 * 1024
+                availMem = beforeMemAvail
+                threshold = 240L * 1024 * 1024
+                lowMemory = false
+            }
+        )
+        vm.refreshTelemetry()
+        val refreshDeadline = System.currentTimeMillis() + 3000L
+        while (vm.uiState.value.isRefreshing && System.currentTimeMillis() < refreshDeadline) {
+            mainLooper.idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(10)
+        }
+        composeRule.waitForIdle()
+
+        val attemptedPackages = mutableListOf<String>()
+        vm.isAccessibilityEnabledOverrideForTest = true
+        vm.quickCleanForceStopExecutorForTest = { app ->
+            attemptedPackages.add(app.packageName)
+            // Simulate Android actually releasing RAM after stopping YouTube TV
+            Shadows.shadowOf(am).setMemoryInfo(
+                ActivityManager.MemoryInfo().apply {
+                    totalMem = 3072L * 1024 * 1024
+                    availMem = afterMemAvail
+                    threshold = 240L * 1024 * 1024
+                    lowMemory = false
+                }
+            )
+            if (app.packageName == "com.google.android.youtube.tv") {
+                ActionExecutionOutcome(
+                    packageName = app.packageName,
+                    appLabel = app.label,
+                    actionType = MaintenanceActionType.FORCE_STOP,
+                    result = MaintenanceActionResult.DONE_CONFIRMED,
+                    reasonCode = "confirmed_disabled",
+                )
+            } else {
+                ActionExecutionOutcome(
+                    packageName = app.packageName,
+                    appLabel = app.label,
+                    actionType = MaintenanceActionType.FORCE_STOP,
+                    result = MaintenanceActionResult.NOT_SUPPORTED,
+                    reasonCode = "force_stop_disabled",
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("home_clean_now_button").assertIsDisplayed().performTouchInput { click() }
         val ramDeadline = System.currentTimeMillis() + 6000L
-        while ((vm.uiState.value.isRescueRunning || vm.uiState.value.result == null) &&
+        while ((vm.uiState.value.isRescueRunning || vm.uiState.value.isRamCleaning || vm.uiState.value.result === previousResult) &&
             System.currentTimeMillis() < ramDeadline
         ) {
             mainLooper.idleFor(100, TimeUnit.MILLISECONDS)
             Thread.sleep(10)
         }
         composeRule.waitForIdle()
-        assertNotNull(vm.uiState.value.result)
-        composeRule.onNodeWithTag("run_rescue_again_button").assertIsDisplayed()
+
+        assertTrue(attemptedPackages.contains("com.google.android.youtube.tv"))
+        assertEquals(beforeMemAvail, vm.uiState.value.quickCleanBeforeSnapshot?.memoryAvailableBytes)
+        assertEquals(beforeMemAvail, vm.uiState.value.result?.delta?.baselineSnapshot?.memoryAvailableBytes)
+        assertEquals(afterMemAvail, vm.uiState.value.result?.delta?.currentSnapshot?.memoryAvailableBytes)
+        assertEquals(1, vm.uiState.value.result?.processesSignaledCount)
+        composeRule.onNodeWithTag("home_result_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_delta", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("700 MB freed", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_counts", useUnmergedTree = true).assertIsDisplayed()
+        // If VLC was queued and skipped due to force_stop_disabled, its exact reason line is visible
+        if (vm.uiState.value.quickCleanSkippedDetails.isNotEmpty()) {
+            composeRule.onNodeWithTag("home_result_skip_reasons", useUnmergedTree = true).assertIsDisplayed()
+        }
     }
 
     @Test
-    fun `home screen renders subtle progress indicators for RAM CLEAR and CACHE CLEAN only during active maintenance`() {
+    fun `home screen shows cleaning state and honest before after deltas without fake freed claims`() {
+        val beforeSnap = DeviceSnapshot(
+            capturedAtMillis = 1000L,
+            memoryAvailableBytes = 600L * 1024 * 1024,
+            memoryTotalBytes = 3072L * 1024 * 1024,
+            memoryLowThresholdBytes = 200L * 1024 * 1024,
+            isLowMemoryFlag = false,
+            isLowRamDevice = false,
+            storageAvailableBytes = 4000L * 1024 * 1024,
+            storageTotalBytes = 8192L * 1024 * 1024,
+            allocatableCacheBytes = null,
+            ownCacheBytes = 0L,
+            capabilityMode = CapabilityMode.STANDARD_TV,
+            canLaunchAllCacheClear = false,
+            canLaunchStorageSettings = true,
+            thermalStatus = ThermalStatusBand.COOL,
+        )
+        val afterFreedSnap = beforeSnap.copy(
+            capturedAtMillis = 2000L,
+            memoryAvailableBytes = 1500L * 1024 * 1024,
+        )
+        val afterSameSnap = beforeSnap.copy(capturedAtMillis = 2000L)
+        val afterMoreUsedSnap = beforeSnap.copy(
+            capturedAtMillis = 2000L,
+            memoryAvailableBytes = 400L * 1024 * 1024,
+        )
+
         val activeState = mutableStateOf(
             RescueUiState(
+                snapshot = beforeSnap,
                 isRamCleaning = false,
                 isCacheCleaning = false,
+                isRescueRunning = false,
             )
         )
 
@@ -1104,31 +1189,83 @@ class ExampleRobolectricTest {
             TvRescueTheme {
                 HomeScreen(
                     uiState = activeState.value,
-                    onStartRescue = {},
+                    onCleanNow = {},
+                    onOpenDetails = {},
                 )
             }
         }
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("home_wing_ram_progress", useUnmergedTree = true).assertDoesNotExist()
-        composeRule.onNodeWithTag("home_wing_cache_progress", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithText("Clean now").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_card").assertDoesNotExist()
 
-        activeState.value = RescueUiState(
+        // Active clean shows queue progress (app name + remaining count) and suppresses stale result
+        activeState.value = activeState.value.copy(
             isRamCleaning = true,
-            ramCleanProgress = 0.45f,
-            isCacheCleaning = true,
-            cacheCleanProgress = 0.72f,
+            quickCleanCurrentApp = "YouTube TV",
+            quickCleanRemainingCount = 2,
+            quickCleanTotalCount = 3,
+            ramCleanProgress = 0.33f,
         )
         composeRule.waitForIdle()
+        composeRule.onNodeWithText("Cleaning…").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_clean_progress").assertIsDisplayed()
+        composeRule.onNodeWithText("Stopping YouTube TV", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("2 left", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_card").assertDoesNotExist()
 
-        composeRule.onNodeWithTag("home_wing_ram_progress", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertRangeInfoEquals(ProgressBarRangeInfo(0.45f, 0f..1f))
-        composeRule.onNodeWithTag("home_wing_cache_progress", useUnmergedTree = true)
-            .assertIsDisplayed()
-            .assertRangeInfoEquals(ProgressBarRangeInfo(0.72f, 0f..1f))
-        composeRule.onNodeWithText("Checking memory · 45%").assertIsDisplayed()
-        composeRule.onNodeWithText("Cleaning cache · 72%").assertIsDisplayed()
+        // Freed RAM shows frozen before -> after, positive delta, and real stopped/skipped counts
+        val freedDelta = RescueDelta(
+            baselineSnapshot = beforeSnap,
+            currentSnapshot = afterFreedSnap,
+            visitedHandoff = null,
+            verifiedAtMillis = 2000L,
+        )
+        activeState.value = activeState.value.copy(
+            snapshot = afterFreedSnap,
+            quickCleanBeforeSnapshot = beforeSnap,
+            quickCleanCurrentApp = null,
+            quickCleanRemainingCount = 0,
+            quickCleanStoppedCount = 2,
+            quickCleanSkippedCount = 1,
+            quickCleanSkippedDetails = listOf("Chrome - force_stop_not_found"),
+            isRamCleaning = false,
+            latestDelta = freedDelta,
+            result = RescueResult(
+                outcomeType = RescueOutcomeType.RECOVERED,
+                completedActions = listOf("com.a", "com.b"),
+                skippedActions = listOf("com.android.chrome"),
+                ownCacheBeforeBytes = 0L,
+                ownCacheDeletedBytes = 0L,
+                ownCacheFailures = 0,
+                delta = freedDelta,
+                processesSignaledCount = 2,
+                appsClosedPackages = listOf("com.a", "com.b"),
+                settledAtMillis = 2000L,
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_result_card").assertIsDisplayed()
+        composeRule.onNodeWithText("900 MB freed", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("2 stopped · 1 skipped", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_skip_reasons", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Chrome - force_stop_not_found", useUnmergedTree = true).assertIsDisplayed()
+
+        // Zero change renders neutral "No change"
+        val zeroDelta = freedDelta.copy(currentSnapshot = afterSameSnap)
+        activeState.value = activeState.value.copy(
+            result = activeState.value.result!!.copy(delta = zeroDelta),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("No change", useUnmergedTree = true).assertIsDisplayed()
+
+        // Negative delta renders honest "more used"
+        val moreUsedDelta = freedDelta.copy(currentSnapshot = afterMoreUsedSnap)
+        activeState.value = activeState.value.copy(
+            result = activeState.value.result!!.copy(delta = moreUsedDelta),
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("200 MB more used", useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test
@@ -1656,4 +1793,1006 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("feedback_banner").assertIsDisplayed()
         composeRule.onNodeWithTag("feedback_banner_text").assertTextContains("0 B", substring = true)
     }
+
+    @Test
+    fun `action engine resolves dynamic settings package and trusts resolved or dot-settings packages only`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        val oemDetails = ComponentName("com.vendor.tv.appsettings", "com.vendor.tv.appsettings.DetailsActivity")
+        shadowPm.addActivityIfNotPresent(oemDetails)
+        shadowPm.addIntentFilterForActivity(
+            oemDetails,
+            IntentFilter(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                addCategory("android.intent.category.DEFAULT")
+                addDataScheme("package")
+            },
+        )
+
+        val resolvedPkg = ActionEngine.resolveAppDetailsSettingsPackage(app, "com.google.android.youtube.tv")
+        assertEquals("com.vendor.tv.appsettings", resolvedPkg)
+        assertTrue(ActionEngine.isTrustedSettingsPackage("com.vendor.tv.appsettings", resolvedPkg))
+        assertTrue(ActionEngine.isTrustedSettingsPackage("com.android.settings", resolvedPkg))
+        assertTrue(ActionEngine.isTrustedSettingsPackage("com.android.tv.settings", resolvedPkg))
+        assertTrue(ActionEngine.isTrustedSettingsPackage("com.google.android.tv.settings", resolvedPkg))
+        assertFalse(ActionEngine.isTrustedSettingsPackage("com.android.chrome", resolvedPkg))
+        assertFalse(ActionEngine.isTrustedSettingsPackage(null, resolvedPkg))
+    }
+
+    @Test
+    fun `clean now survives executor exception keeps home alive and surfaces step error reason`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        val ytComponent = ComponentName("com.google.android.youtube.tv", "com.google.android.youtube.tv.MainActivity")
+        shadowPm.addActivityIfNotPresent(ytComponent)
+        shadowPm.addIntentFilterForActivity(
+            ytComponent,
+            IntentFilter("android.intent.action.MAIN").apply {
+                addCategory("android.intent.category.LEANBACK_LAUNCHER")
+            },
+        )
+
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        Shadows.shadowOf(am).setMemoryInfo(
+            ActivityManager.MemoryInfo().apply {
+                totalMem = 3072L * 1024 * 1024
+                availMem = 1200L * 1024 * 1024
+                threshold = 240L * 1024 * 1024
+                lowMemory = false
+            }
+        )
+
+        val vm = RescueViewModel(app).apply {
+            settleDelayMillis = 0L
+            isAccessibilityEnabledOverrideForTest = true
+            quickCleanForceStopExecutorForTest = {
+                throw IllegalStateException("simulated_a11y_stale_node")
+            }
+        }
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+
+        composeRule.setContent {
+            val state by vm.uiState.collectAsState()
+            TvRescueTheme(reduceMotion = true) {
+                HomeScreen(
+                    uiState = state,
+                    onCleanNow = vm::runQuickClean,
+                    onOpenDetails = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("home_clean_now_button").assertIsDisplayed().performTouchInput { click() }
+
+        val deadline = System.currentTimeMillis() + 5000L
+        while ((vm.uiState.value.isRescueRunning || vm.uiState.value.isRamCleaning || vm.uiState.value.result == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            mainLooper.idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(10)
+        }
+        composeRule.waitForIdle()
+
+        assertFalse(vm.uiState.value.isRescueRunning)
+        assertFalse(vm.uiState.value.isRamCleaning)
+        assertNotNull(vm.uiState.value.result)
+        assertTrue(
+            vm.uiState.value.quickCleanSkippedDetails.any { it.contains("step_error:IllegalStateException") }
+        )
+        composeRule.onNodeWithTag("home_result_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_skip_reasons", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `accessibility component check matches manifest and turn on chip launches settings with explicit feedback`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val bridge = SystemActionBridge(app)
+        val expected = bridge.expectedAccessibilityComponentName()
+        assertEquals(app.packageName, expected.packageName)
+        assertEquals("com.example.service.MaintenanceAccessibilityService", expected.className)
+
+        // Wrong service enabled -> must stay false
+        Settings.Secure.putString(
+            app.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            "com.other.app/com.other.app.OtherService",
+        )
+        assertFalse(bridge.isAccessibilityServiceEnabled())
+
+        // Exact manifest component enabled in Settings.Secure -> must detect as enabled
+        Settings.Secure.putString(
+            app.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            expected.flattenToString(),
+        )
+        assertTrue(bridge.isAccessibilityServiceEnabled())
+
+        // Clear for launch-path assertions
+        Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
+
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        Shadows.shadowOf(app).checkActivities(true)
+
+        // Neither Accessibility nor Settings available -> explicit NO_HANDLER with detail
+        val missingRes = bridge.openAccessibilitySettingsDetailed(null)
+        assertEquals(AccessibilitySettingsLaunchOutcome.NO_HANDLER, missingRes.outcome)
+        assertNotNull(missingRes.detail)
+
+        // Only generic Settings available -> explicit fallback outcome (never silent)
+        val settingsComponent = ComponentName("com.android.tv.settings", "com.android.tv.settings.MainSettings")
+        shadowPm.addActivityIfNotPresent(settingsComponent)
+        shadowPm.addIntentFilterForActivity(
+            settingsComponent,
+            IntentFilter(Settings.ACTION_SETTINGS).apply { addCategory("android.intent.category.DEFAULT") },
+        )
+        val fallbackRes = bridge.openAccessibilitySettingsDetailed(null)
+        assertEquals(AccessibilitySettingsLaunchOutcome.OPENED_SETTINGS_FALLBACK, fallbackRes.outcome)
+        assertNotNull(fallbackRes.detail)
+
+        // Register ACTION_ACCESSIBILITY_SETTINGS and press Home "Turn on" chip via TvNavGraph
+        shadowPm.addIntentFilterForActivity(
+            settingsComponent,
+            IntentFilter(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply { addCategory("android.intent.category.DEFAULT") },
+        )
+        val vm = RescueViewModel(app)
+        composeRule.setContent {
+            val state by vm.uiState.collectAsState()
+            TvRescueTheme(reduceMotion = true) {
+                TvNavGraph(
+                    uiState = state,
+                    viewModel = vm,
+                    launchSystemIntentForResult = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_accessibility_button").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+
+        val startedIntent = Shadows.shadowOf(app).nextStartedActivity
+        // Drain prior fallback intents and assert an ACTION_ACCESSIBILITY_SETTINGS intent was launched
+        val launchedActions = mutableListOf<String?>()
+        var next = startedIntent
+        while (next != null) {
+            launchedActions.add(next.action)
+            next = Shadows.shadowOf(app).nextStartedActivity
+        }
+        assertTrue(launchedActions.contains(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        composeRule.onNodeWithTag("feedback_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("feedback_banner_text").assertTextContains("Opening Android Settings...", substring = true)
+    }
+
+    private fun fakeNode(
+        label: String? = null,
+        viewId: String? = null,
+        clickable: Boolean = true,
+        nodesById: Map<String, List<AccessibilityNodeInfo>> = emptyMap(),
+        nodesByText: Map<String, List<AccessibilityNodeInfo>> = emptyMap(),
+        children: List<AccessibilityNodeInfo> = emptyList(),
+    ): AccessibilityNodeInfo = object : AccessibilityNodeInfo() {
+        override fun getText(): CharSequence? = label
+        override fun getContentDescription(): CharSequence? = null
+        override fun getViewIdResourceName(): String? = viewId
+        override fun isClickable(): Boolean = clickable
+        override fun isEnabled(): Boolean = true
+        override fun getChildCount(): Int = children.size
+        override fun getChild(index: Int): AccessibilityNodeInfo? = children.getOrNull(index)
+        override fun getParent(): AccessibilityNodeInfo? = null
+        override fun findAccessibilityNodeInfosByViewId(id: String): MutableList<AccessibilityNodeInfo> =
+            nodesById[id]?.toMutableList() ?: mutableListOf()
+        override fun findAccessibilityNodeInfosByText(text: String): MutableList<AccessibilityNodeInfo> =
+            nodesByText.entries
+                .filter { (k, _) -> k.contains(text, ignoreCase = true) || text.contains(k, ignoreCase = true) }
+                .flatMap { it.value }
+                .toMutableList()
+    }
+
+    @Test
+    fun `confirm dialog button lookup prefers button1 and excludes cancel labels`() {
+        // 1) Prefers android:id/button1 ("OK") over android:id/button2 ("Cancel")
+        val okButton = fakeNode(label = "OK", viewId = "android:id/button1")
+        val cancelButton = fakeNode(label = "Cancel", viewId = "android:id/button2")
+        val titleNode = fakeNode(label = "Force stop?", viewId = "android:id/alertTitle")
+        val enDialog = fakeNode(
+            nodesById = mapOf(
+                "android:id/alertTitle" to listOf(titleNode),
+                "android:id/button1" to listOf(okButton),
+                "android:id/button2" to listOf(cancelButton),
+            ),
+            nodesByText = mapOf(
+                "OK" to listOf(okButton),
+                "Cancel" to listOf(cancelButton),
+            ),
+        )
+        assertSame(okButton, ActionEngine.findConfirmDialogButton(enDialog))
+
+        // 2) Rejects Cancel / إلغاء even if placed under android:id/button1
+        val mislabeledCancelEn = fakeNode(label = "Cancel", viewId = "android:id/button1")
+        val mislabeledCancelAr = fakeNode(label = "إلغاء", viewId = "android:id/button1")
+        val cancelOnlyDialog = fakeNode(
+            nodesById = mapOf(
+                "android:id/alertTitle" to listOf(titleNode),
+                "android:id/button1" to listOf(mislabeledCancelEn, mislabeledCancelAr),
+                "android:id/button2" to listOf(mislabeledCancelAr),
+            ),
+            nodesByText = mapOf(
+                "Cancel" to listOf(mislabeledCancelEn),
+                "إلغاء" to listOf(mislabeledCancelAr),
+            ),
+        )
+        assertNull(ActionEngine.findConfirmDialogButton(cancelOnlyDialog))
+
+        // 3) Matches Arabic "إيقاف" inside a Force stop dialog when button1 id is missing
+        val arStop = fakeNode(label = "إيقاف")
+        val arCancel = fakeNode(label = "إلغاء")
+        val arDialog = fakeNode(
+            nodesByText = mapOf(
+                "إيقاف" to listOf(arStop),
+                "إلغاء" to listOf(arCancel),
+            ),
+            children = listOf(arCancel, arStop),
+        )
+        assertSame(arStop, ActionEngine.findConfirmDialogButton(arDialog))
+
+        // 4) Does not treat regular App Info "Force stop" button as a confirm button when no dialog is shown
+        val appInfoForceStop = fakeNode(label = "Force stop")
+        val appInfoRoot = fakeNode(
+            nodesByText = mapOf("Force stop" to listOf(appInfoForceStop)),
+            children = listOf(appInfoForceStop),
+        )
+        assertNull(ActionEngine.findConfirmDialogButton(appInfoRoot))
+    }
+
+    @Test
+    fun `confirm dialog candidate selection prioritizes TYPE_SYSTEM and android package windows`() {
+        val appInfoButton = fakeNode(label = "OK", viewId = "com.android.settings:id/button1")
+        val appInfoWindow = ActionEngine.DialogWindowCandidate(
+            root = fakeNode(
+                nodesByText = mapOf("OK" to listOf(appInfoButton)),
+                children = listOf(appInfoButton),
+            ),
+            windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION,
+            packageName = "com.android.settings",
+            isActive = true,
+            isFocused = true,
+        )
+
+        // Dialog in a separate TYPE_SYSTEM / package="android" window whose button1 is only exposed via viewIdResourceName
+        val systemDialogOk = fakeNode(label = "OK", viewId = "android:id/button1")
+        val systemDialogCancel = fakeNode(label = "Cancel", viewId = "android:id/button2")
+        val systemDialogWindow = ActionEngine.DialogWindowCandidate(
+            root = fakeNode(
+                children = listOf(systemDialogCancel, systemDialogOk),
+            ),
+            windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+            packageName = "android",
+            isActive = false,
+            isFocused = false,
+        )
+
+        assertSame(
+            systemDialogOk,
+            ActionEngine.findConfirmDialogButtonInCandidates(listOf(appInfoWindow, systemDialogWindow)),
+        )
+
+        // Unrelated TYPE_SYSTEM chrome (e.g. status bar) with a "Stop" control must not match as a confirm dialog
+        val statusBarStop = fakeNode(label = "Stop")
+        val statusBarWindow = ActionEngine.DialogWindowCandidate(
+            root = fakeNode(
+                nodesByText = mapOf("Stop" to listOf(statusBarStop)),
+                children = listOf(statusBarStop),
+            ),
+            windowType = android.view.accessibility.AccessibilityWindowInfo.TYPE_SYSTEM,
+            packageName = "com.android.systemui",
+            isActive = false,
+            isFocused = false,
+        )
+        assertNull(ActionEngine.findConfirmDialogButtonInCandidates(listOf(statusBarWindow)))
+    }
+
+    @Test
+    fun `quick clean queues all running and unstopped user apps and waits for settings process exit`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = RescueViewModel(app)
+        assertEquals(8_000L, vm.settleTimeoutMillis)
+
+        fun candidate(
+            pkg: String,
+            label: String,
+            isSystem: Boolean = false,
+            status: AppActivityStatus = AppActivityStatus.UNSTOPPED,
+            likelyActive: Boolean = false,
+            notStopped: Boolean = true,
+            pss: Long? = null,
+            protected: Boolean = false,
+            hasLauncherEntry: Boolean = true,
+        ) = AppCandidate(
+            packageName = pkg,
+            label = label,
+            category = AppCategory.STREAMING,
+            isSystemApp = isSystem,
+            lastUpdateTimeMillis = 0L,
+            supportsAppDetails = true,
+            isLikelyActive = likelyActive,
+            activityStatus = status,
+            isNotForceStopped = notStopped,
+            pssBytes = pss,
+            isProtected = protected,
+            hasLauncherEntry = hasLauncherEntry,
+        )
+
+        val queue = vm.buildQuickCleanQueue(
+            discoveredApps = listOf(
+                candidate("com.user.light", "Light App", status = AppActivityStatus.LIVE_PROCESS, likelyActive = true, pss = 40L * 1024 * 1024),
+                candidate("com.user.heavy", "Heavy App", status = AppActivityStatus.LIVE_PROCESS, likelyActive = true, pss = 220L * 1024 * 1024),
+                candidate("com.user.unstopped", "Unstopped App", status = AppActivityStatus.UNSTOPPED, likelyActive = false, notStopped = true),
+                candidate("com.user.stopped", "Stopped App", status = AppActivityStatus.FORCE_STOPPED, likelyActive = false, notStopped = false),
+                candidate("com.user.protected", "Protected App", status = AppActivityStatus.LIVE_PROCESS, likelyActive = true, protected = true),
+                candidate("com.oem.launcher", "TV Launcher", status = AppActivityStatus.LIVE_PROCESS, likelyActive = true),
+                candidate("com.google.android.inputmethod.latin", "Gboard", status = AppActivityStatus.LIVE_PROCESS, likelyActive = true),
+                candidate(app.packageName, "TV Rescue", status = AppActivityStatus.LIVE_PROCESS, likelyActive = true),
+            ),
+            selfPackageName = app.packageName,
+            homeLauncherPackage = "com.oem.launcher",
+            enabledImePackages = setOf("com.google.android.inputmethod.latin"),
+            userProtectedPackages = setOf("com.user.protected"),
+        )
+        assertEquals(
+            listOf("com.user.heavy", "com.user.light", "com.user.unstopped"),
+            queue.map { it.packageName },
+        )
+
+        // Verify AndroidDeviceTelemetryAdapter.isSettingsProcessRunning respects importance & Settings package names
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val adapter = AndroidDeviceTelemetryAdapter(app, OwnCacheCleaner(app), SystemActionBridge(app))
+        Shadows.shadowOf(am).setProcesses(
+            listOf(
+                ActivityManager.RunningAppProcessInfo("com.android.tv.settings", 1234, arrayOf("com.android.tv.settings")).apply {
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED
+                }
+            )
+        )
+        assertTrue(adapter.isSettingsProcessRunning())
+        Shadows.shadowOf(am).setProcesses(
+            listOf(
+                ActivityManager.RunningAppProcessInfo("com.android.tv.settings", 1234, arrayOf("com.android.tv.settings")).apply {
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE
+                }
+            )
+        )
+        assertFalse(adapter.isSettingsProcessRunning())
+
+        // Verify runQuickClean polls isSettingsProcessRunningForTest before capturing "after" RAM
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        val ytComponent = ComponentName("com.google.android.youtube.tv", "com.google.android.youtube.tv.MainActivity")
+        shadowPm.addActivityIfNotPresent(ytComponent)
+        shadowPm.addIntentFilterForActivity(
+            ytComponent,
+            IntentFilter("android.intent.action.MAIN").apply {
+                addCategory("android.intent.category.LEANBACK_LAUNCHER")
+            },
+        )
+        val memInfoBefore = ActivityManager.MemoryInfo().apply {
+            totalMem = 3072L * 1024 * 1024
+            availMem = 1200L * 1024 * 1024
+            threshold = 240L * 1024 * 1024
+            lowMemory = false
+        }
+        val memInfoAfter = ActivityManager.MemoryInfo().apply {
+            totalMem = 3072L * 1024 * 1024
+            availMem = 1600L * 1024 * 1024
+            threshold = 240L * 1024 * 1024
+            lowMemory = false
+        }
+        Shadows.shadowOf(am).setMemoryInfo(memInfoBefore)
+
+        var pollCount = 0
+        vm.settleDelayMillis = 0L
+        vm.settleTimeoutMillis = 2_000L
+        vm.settlePollIntervalMillis = 25L
+        vm.isAccessibilityEnabledOverrideForTest = true
+        vm.quickCleanForceStopExecutorForTest = { target ->
+            ActionExecutionOutcome(
+                packageName = target.packageName,
+                appLabel = target.label,
+                actionType = MaintenanceActionType.FORCE_STOP,
+                result = MaintenanceActionResult.DONE_CONFIRMED,
+                reasonCode = "confirmed_disabled",
+            )
+        }
+        vm.isSettingsProcessRunningForTest = {
+            pollCount++
+            if (pollCount < 3) {
+                true
+            } else {
+                Shadows.shadowOf(am).setMemoryInfo(memInfoAfter)
+                false
+            }
+        }
+
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+        vm.runQuickClean()
+        val deadline = System.currentTimeMillis() + 5_000L
+        while ((vm.uiState.value.isRescueRunning || vm.uiState.value.result == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            mainLooper.idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(10)
+        }
+        assertTrue("Expected Settings process poll >= 3 times, got $pollCount", pollCount >= 3)
+        assertEquals(1600L * 1024 * 1024, vm.uiState.value.result?.delta?.currentSnapshot?.memoryAvailableBytes)
+        assertEquals(1200L * 1024 * 1024, vm.uiState.value.result?.delta?.baselineSnapshot?.memoryAvailableBytes)
+    }
+
+    @Test
+    fun `home result shows no drop note when stopped without freeing memory and settle delay is 2s`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = RescueViewModel(app)
+        assertEquals(2_000L, vm.settleDelayMillis)
+
+        val total = 3L * 1024 * 1024 * 1024
+        val beforeSnap = DeviceSnapshot(
+            capturedAtMillis = 1_000L,
+            memoryAvailableBytes = 1_700L * 1024 * 1024,
+            memoryTotalBytes = total,
+            memoryLowThresholdBytes = 240L * 1024 * 1024,
+            isLowMemoryFlag = false,
+            isLowRamDevice = false,
+            storageAvailableBytes = 8L * 1024 * 1024 * 1024,
+            storageTotalBytes = 16L * 1024 * 1024 * 1024,
+            allocatableCacheBytes = null,
+            ownCacheBytes = 0L,
+            capabilityMode = CapabilityMode.STANDARD_TV,
+            canLaunchAllCacheClear = false,
+            canLaunchStorageSettings = true,
+        )
+        val afterHigherUsedSnap = beforeSnap.copy(
+            capturedAtMillis = 5_000L,
+            memoryAvailableBytes = 1_650L * 1024 * 1024,
+        )
+        val afterFreedSnap = beforeSnap.copy(
+            capturedAtMillis = 9_000L,
+            memoryAvailableBytes = 2_100L * 1024 * 1024,
+        )
+
+        val stateHolder = mutableStateOf(
+            RescueUiState(
+                snapshot = afterHigherUsedSnap,
+                quickCleanBeforeSnapshot = beforeSnap,
+                quickCleanStoppedCount = 1,
+                result = RescueResult(
+                    outcomeType = RescueOutcomeType.RECOVERED,
+                    completedActions = emptyList(),
+                    skippedActions = emptyList(),
+                    ownCacheBeforeBytes = 0L,
+                    ownCacheDeletedBytes = 0L,
+                    ownCacheFailures = 0,
+                    delta = RescueDelta(
+                        baselineSnapshot = beforeSnap,
+                        currentSnapshot = afterHigherUsedSnap,
+                        visitedHandoff = null,
+                        verifiedAtMillis = 5_000L,
+                    ),
+                    processesSignaledCount = 1,
+                    settledAtMillis = 5_000L,
+                ),
+            )
+        )
+
+        composeRule.setContent {
+            TvRescueTheme(reduceMotion = true) {
+                HomeScreen(
+                    uiState = stateHolder.value,
+                    onCleanNow = {},
+                    onOpenDetails = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_result_no_drop_note", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextContains("Memory did not drop after stopping.")
+
+        // When memory actually dropped, the no-drop warning disappears
+        composeRule.runOnIdle {
+            stateHolder.value = stateHolder.value.copy(
+                snapshot = afterFreedSnap,
+                result = stateHolder.value.result?.copy(
+                    delta = RescueDelta(
+                        baselineSnapshot = beforeSnap,
+                        currentSnapshot = afterFreedSnap,
+                        visitedHandoff = null,
+                        verifiedAtMillis = 9_000L,
+                    ),
+                ),
+            )
+        }
+        composeRule.waitForIdle()
+        assertTrue(
+            composeRule.onAllNodes(hasTestTag("home_result_no_drop_note"), useUnmergedTree = true)
+                .fetchSemanticsNodes()
+                .isEmpty()
+        )
+    }
+
+    @Test
+    fun `already stopped is counted separately self package is refused and hard timeouts are enforced`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = RescueViewModel(app)
+        assertEquals(8_000L, vm.perAppTimeoutMillis)
+        assertEquals(60_000L, vm.queueTimeoutMillis)
+
+        // ActionEngine must refuse our own package outright
+        val selfStarted = ActionEngine.startAction(
+            context = app,
+            packageName = app.packageName,
+            appLabel = "TV Rescue",
+            actionType = MaintenanceActionType.FORCE_STOP,
+            defaultLauncherPackage = null,
+        )
+        assertFalse(selfStarted)
+        assertEquals("protected_app", ActionEngine.latestOutcome.value?.reasonCode)
+
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        val chromeComponent = ComponentName("com.android.chrome", "com.google.android.apps.chrome.Main")
+        val ytComponent = ComponentName("com.google.android.youtube.tv", "com.google.android.youtube.tv.MainActivity")
+        shadowPm.addActivityIfNotPresent(chromeComponent)
+        shadowPm.addActivityIfNotPresent(ytComponent)
+        shadowPm.addIntentFilterForActivity(
+            chromeComponent,
+            IntentFilter("android.intent.action.MAIN").apply { addCategory("android.intent.category.LAUNCHER") },
+        )
+        shadowPm.addIntentFilterForActivity(
+            ytComponent,
+            IntentFilter("android.intent.action.MAIN").apply { addCategory("android.intent.category.LEANBACK_LAUNCHER") },
+        )
+
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        Shadows.shadowOf(am).setMemoryInfo(
+            ActivityManager.MemoryInfo().apply {
+                totalMem = 3072L * 1024 * 1024
+                availMem = 1200L * 1024 * 1024
+                threshold = 240L * 1024 * 1024
+                lowMemory = false
+            }
+        )
+
+        vm.settleDelayMillis = 0L
+        vm.perAppTimeoutMillis = 500L
+        vm.isAccessibilityEnabledOverrideForTest = true
+        vm.quickCleanForceStopExecutorForTest = { target ->
+            if (target.packageName == "com.android.chrome") {
+                ActionExecutionOutcome(
+                    packageName = target.packageName,
+                    appLabel = target.label,
+                    actionType = MaintenanceActionType.FORCE_STOP,
+                    result = MaintenanceActionResult.NOT_SUPPORTED,
+                    reasonCode = "already_stopped",
+                )
+            } else {
+                ActionExecutionOutcome(
+                    packageName = target.packageName,
+                    appLabel = target.label,
+                    actionType = MaintenanceActionType.FORCE_STOP,
+                    result = MaintenanceActionResult.DONE_CONFIRMED,
+                    reasonCode = "confirmed_disabled",
+                )
+            }
+        }
+
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+        composeRule.setContent {
+            val state by vm.uiState.collectAsState()
+            TvRescueTheme(reduceMotion = true) {
+                HomeScreen(
+                    uiState = state,
+                    onCleanNow = vm::runQuickClean,
+                    onOpenDetails = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        vm.runQuickClean()
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        while ((vm.uiState.value.isRescueRunning || vm.uiState.value.result == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            mainLooper.idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(10)
+        }
+        composeRule.waitForIdle()
+
+        assertEquals(1, vm.uiState.value.quickCleanStoppedCount)
+        assertEquals(1, vm.uiState.value.quickCleanAlreadyStoppedCount)
+        assertEquals(0, vm.uiState.value.quickCleanSkippedCount)
+        assertTrue(vm.uiState.value.quickCleanSkippedDetails.isEmpty())
+        composeRule.onNodeWithTag("home_result_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("home_result_already_stopped", useUnmergedTree = true)
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("1 already stopped", useUnmergedTree = true)
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun `warm up runs before before baseline and home plus details display queue diagnostics`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        val chromeComponent = ComponentName("com.android.chrome", "com.google.android.apps.chrome.Main")
+        val ytComponent = ComponentName("com.google.android.youtube.tv", "com.google.android.youtube.tv.MainActivity")
+        val vlcComponent = ComponentName("org.videolan.vlc", "org.videolan.vlc.MainActivity")
+        shadowPm.addActivityIfNotPresent(chromeComponent)
+        shadowPm.addActivityIfNotPresent(ytComponent)
+        shadowPm.addActivityIfNotPresent(vlcComponent)
+        listOf(chromeComponent, ytComponent, vlcComponent).forEach { comp ->
+            shadowPm.addIntentFilterForActivity(
+                comp,
+                IntentFilter("android.intent.action.MAIN").apply { addCategory("android.intent.category.LEANBACK_LAUNCHER") },
+            )
+        }
+
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val initialAvail = 1_500L * 1024 * 1024 // Before Settings warms up
+        val warmUpAvail = 1_300L * 1024 * 1024  // After Settings warm-up trip (baseline "before")
+        val afterAvail = 1_420L * 1024 * 1024   // After force-stops settle
+
+        Shadows.shadowOf(am).setMemoryInfo(
+            ActivityManager.MemoryInfo().apply {
+                totalMem = 3072L * 1024 * 1024
+                availMem = initialAvail
+                threshold = 240L * 1024 * 1024
+                lowMemory = false
+            }
+        )
+
+        val events = mutableListOf<String>()
+        var settingsChecks = 0
+        val vm = RescueViewModel(app).apply {
+            settleDelayMillis = 0L
+            settleTimeoutMillis = 1_000L
+            settlePollIntervalMillis = 20L
+            isAccessibilityEnabledOverrideForTest = true
+            quickCleanWarmUpExecutorForTest = { first ->
+                events.add("warmup:${first.packageName}")
+                Shadows.shadowOf(am).setMemoryInfo(
+                    ActivityManager.MemoryInfo().apply {
+                        totalMem = 3072L * 1024 * 1024
+                        availMem = warmUpAvail
+                        threshold = 240L * 1024 * 1024
+                        lowMemory = false
+                    }
+                )
+            }
+            isSettingsProcessRunningForTest = {
+                settingsChecks++
+                if (settingsChecks == 1) {
+                    events.add("wait_settings_warmup")
+                    false
+                } else {
+                    Shadows.shadowOf(am).setMemoryInfo(
+                        ActivityManager.MemoryInfo().apply {
+                            totalMem = 3072L * 1024 * 1024
+                            availMem = afterAvail
+                            threshold = 240L * 1024 * 1024
+                            lowMemory = false
+                        }
+                    )
+                    false
+                }
+            }
+            quickCleanForceStopExecutorForTest = { target ->
+                events.add("stop:${target.packageName}")
+                when (target.packageName) {
+                    "com.google.android.youtube.tv" -> ActionExecutionOutcome(
+                        packageName = target.packageName,
+                        appLabel = target.label,
+                        actionType = MaintenanceActionType.FORCE_STOP,
+                        result = MaintenanceActionResult.DONE_CONFIRMED,
+                        reasonCode = "confirmed_disabled",
+                    )
+                    "com.android.chrome" -> ActionExecutionOutcome(
+                        packageName = target.packageName,
+                        appLabel = target.label,
+                        actionType = MaintenanceActionType.FORCE_STOP,
+                        result = MaintenanceActionResult.NOT_SUPPORTED,
+                        reasonCode = "already_stopped",
+                    )
+                    else -> ActionExecutionOutcome(
+                        packageName = target.packageName,
+                        appLabel = target.label,
+                        actionType = MaintenanceActionType.FORCE_STOP,
+                        result = MaintenanceActionResult.FAILED,
+                        reasonCode = "stop_not_confirmed",
+                    )
+                }
+            }
+        }
+
+        val mainLooper = Shadows.shadowOf(Looper.getMainLooper())
+        val showDetails = mutableStateOf(false)
+        val detailsStateOverride = mutableStateOf<RescueUiState?>(null)
+        composeRule.setContent {
+            val state by vm.uiState.collectAsState()
+            TvRescueTheme(reduceMotion = true) {
+                if (!showDetails.value) {
+                    HomeScreen(
+                        uiState = state,
+                        onCleanNow = vm::runQuickClean,
+                        onOpenDetails = {},
+                    )
+                } else {
+                    DetailsScreen(
+                        uiState = detailsStateOverride.value ?: state,
+                        onOpenApps = {},
+                        onOpenStorage = {},
+                        onOpenDeepScan = {},
+                        onOpenNetwork = {},
+                        onOpenTweaks = {},
+                        onOpenBloatware = {},
+                        onOpenHistory = {},
+                        onOpenRestart = {},
+                        onOpenAccessibilitySetup = {},
+                        onOpenSettings = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        vm.runQuickClean()
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        while ((vm.uiState.value.isRescueRunning || vm.uiState.value.result == null) &&
+            System.currentTimeMillis() < deadline
+        ) {
+            mainLooper.idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(10)
+        }
+        composeRule.waitForIdle()
+
+        // Warm-up MUST execute before any force-stop, and baseline must use post-warm-up RAM
+        assertTrue(events.firstOrNull()?.startsWith("warmup:") == true)
+        assertTrue(events.indexOf("wait_settings_warmup") < events.indexOfFirst { it.startsWith("stop:") })
+        assertEquals(warmUpAvail, vm.uiState.value.result?.delta?.baselineSnapshot?.memoryAvailableBytes)
+        assertEquals(afterAvail, vm.uiState.value.result?.delta?.currentSnapshot?.memoryAvailableBytes)
+        assertEquals(3, vm.uiState.value.quickCleanCandidateCount)
+        assertEquals(1, vm.uiState.value.quickCleanStoppedCount)
+        assertEquals(1, vm.uiState.value.quickCleanAlreadyStoppedCount)
+        assertEquals(1, vm.uiState.value.quickCleanSkippedCount)
+        assertEquals(3, vm.uiState.value.quickCleanAppDiagnostics.size)
+
+        composeRule.onNodeWithTag("home_result_queue_summary", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextContains("Queue: 3 · 1 stopped · 1 already stopped · 1 skipped")
+
+        // Verify DetailsScreen renders the summary line and every candidate app + excluded reason
+        composeRule.runOnIdle {
+            detailsStateOverride.value = vm.uiState.value.copy(
+                quickCleanExcludedDiagnostics = listOf(
+                    QuickCleanAppDiagnostic(
+                        packageName = "com.android.settings",
+                        label = "Settings",
+                        status = QuickCleanAppOutcomeStatus.EXCLUDED,
+                        reasonCode = "protected_app",
+                    )
+                )
+            )
+            showDetails.value = true
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("details_queue_summary", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextContains("Queue: 3 · 1 stopped · 1 already stopped · 1 skipped")
+        composeRule.onNodeWithTag("details_diag_item_com.google.android.youtube.tv", useUnmergedTree = true)
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("details_diag_item_com.android.chrome", useUnmergedTree = true)
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("details_diag_item_org.videolan.vlc", useUnmergedTree = true)
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("details_excluded_item_com.android.settings", useUnmergedTree = true)
+            .assertIsDisplayed()
+            .assertTextContains("protected_app", substring = true)
+    }
+
+    @Test
+    fun `system launcher apps are queued while hard protected packages are excluded with exact reasons`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+
+        fun registerApp(
+            pkg: String,
+            label: String,
+            flags: Int,
+            category: Int,
+            launcherCategory: String? = android.content.Intent.CATEGORY_LEANBACK_LAUNCHER,
+        ) {
+            val info = android.content.pm.PackageInfo().apply {
+                packageName = pkg
+                versionName = "1.0"
+                applicationInfo = android.content.pm.ApplicationInfo().apply {
+                    packageName = pkg
+                    this.flags = flags
+                    this.category = category
+                    name = label
+                }
+            }
+            shadowPm.installPackage(info)
+            if (launcherCategory != null) {
+                val comp = ComponentName(pkg, "$pkg.MainActivity")
+                shadowPm.addActivityIfNotPresent(comp)
+                shadowPm.addIntentFilterForActivity(
+                    comp,
+                    IntentFilter(android.content.Intent.ACTION_MAIN).apply { addCategory(launcherCategory) },
+                )
+            }
+        }
+
+        // Preinstalled system TV apps (must be discovered & queued regardless of FLAG_SYSTEM / UTILITY category)
+        registerApp(
+            pkg = "com.google.android.youtube.tv",
+            label = "YouTube",
+            flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM,
+            category = android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED,
+            launcherCategory = android.content.Intent.CATEGORY_LEANBACK_LAUNCHER,
+        )
+        registerApp(
+            pkg = "com.netflix.ninja",
+            label = "Netflix",
+            flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM,
+            category = android.content.pm.ApplicationInfo.CATEGORY_VIDEO,
+            launcherCategory = android.content.Intent.CATEGORY_LEANBACK_LAUNCHER,
+        )
+        registerApp(
+            pkg = "com.android.chrome",
+            label = "Chrome",
+            flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM,
+            category = android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED,
+            launcherCategory = android.content.Intent.CATEGORY_LAUNCHER,
+        )
+
+        // Hard-protected vital packages (must NEVER enter queue and must appear in excluded diagnostics)
+        registerApp("com.android.settings", "Settings", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, android.content.Intent.CATEGORY_LAUNCHER)
+        registerApp("com.google.android.tv.settings", "TV Settings", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, android.content.Intent.CATEGORY_LEANBACK_LAUNCHER)
+        registerApp("com.google.android.tvlauncher", "TV Home", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, android.content.Intent.CATEGORY_HOME)
+        registerApp("com.android.systemui", "System UI", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, null)
+        registerApp("com.google.android.gms", "Google Play services", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, null)
+        registerApp("com.google.android.gsf", "Google Services Framework", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, null)
+        registerApp("com.android.vending", "Play Store", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, android.content.Intent.CATEGORY_LEANBACK_LAUNCHER)
+        registerApp("com.google.android.inputmethod.latin", "Gboard", android.content.pm.ApplicationInfo.FLAG_SYSTEM, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, android.content.Intent.CATEGORY_LAUNCHER)
+        registerApp(
+            pkg = "com.oem.criticaldaemon",
+            label = "Critical Daemon",
+            flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM or android.content.pm.ApplicationInfo.FLAG_PERSISTENT,
+            category = android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED,
+            launcherCategory = android.content.Intent.CATEGORY_LEANBACK_LAUNCHER,
+        )
+        // Non-launcher, non-running user app (must be excluded with no_launcher_or_process)
+        registerApp("com.example.backgroundless", "Helper Plugin", 0, android.content.pm.ApplicationInfo.CATEGORY_UNDEFINED, null)
+
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        Shadows.shadowOf(am).setProcesses(
+            listOf(
+                ActivityManager.RunningAppProcessInfo("com.android.systemui", 4001, arrayOf("com.android.systemui")).apply {
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                },
+                ActivityManager.RunningAppProcessInfo("com.google.android.gms", 4002, arrayOf("com.google.android.gms")).apply {
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE
+                },
+                ActivityManager.RunningAppProcessInfo("com.google.android.gsf", 4003, arrayOf("com.google.android.gsf")).apply {
+                    importance = ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE
+                },
+            )
+        )
+
+        val adapter = AndroidDeviceTelemetryAdapter(app, OwnCacheCleaner(app), SystemActionBridge(app))
+        val discovered = adapter.discoverCandidateApps()
+        val vm = RescueViewModel(app)
+        val homeLaunchers = setOf("com.google.android.tvlauncher")
+        val enabledImes = setOf("com.google.android.inputmethod.latin")
+
+        val queue = vm.buildQuickCleanQueue(
+            discoveredApps = discovered,
+            selfPackageName = app.packageName,
+            homeLauncherPackage = "com.google.android.tvlauncher",
+            enabledImePackages = enabledImes,
+            userProtectedPackages = emptySet(),
+            homeLauncherPackages = homeLaunchers,
+        )
+        val queuedPkgs = queue.map { it.packageName }.toSet()
+        assertTrue("YouTube system app must be queued", "com.google.android.youtube.tv" in queuedPkgs)
+        assertTrue("Netflix system app must be queued", "com.netflix.ninja" in queuedPkgs)
+        assertTrue("Chrome system launcher app must be queued", "com.android.chrome" in queuedPkgs)
+
+        val excluded = vm.buildExcludedDiagnostics(
+            discoveredApps = discovered,
+            eligiblePackages = queuedPkgs,
+            selfPackageName = app.packageName,
+            homeLauncherPackage = "com.google.android.tvlauncher",
+            enabledImePackages = enabledImes,
+            userProtectedPackages = emptySet(),
+            homeLauncherPackages = homeLaunchers,
+        ).associateBy { it.packageName }
+
+        assertEquals("protected_settings", excluded["com.android.settings"]?.reasonCode)
+        assertEquals("protected_settings", excluded["com.google.android.tv.settings"]?.reasonCode)
+        assertEquals("protected_launcher", excluded["com.google.android.tvlauncher"]?.reasonCode)
+        assertEquals("protected_system_ui", excluded["com.android.systemui"]?.reasonCode)
+        assertEquals("protected_play_services", excluded["com.google.android.gms"]?.reasonCode)
+        assertEquals("protected_play_services", excluded["com.google.android.gsf"]?.reasonCode)
+        assertEquals("protected_play_store", excluded["com.android.vending"]?.reasonCode)
+        assertEquals("protected_ime", excluded["com.google.android.inputmethod.latin"]?.reasonCode)
+        assertEquals("protected_system_critical", excluded["com.oem.criticaldaemon"]?.reasonCode)
+        assertEquals("self_app", excluded[app.packageName]?.reasonCode)
+        assertEquals("no_launcher_or_process", excluded["com.example.backgroundless"]?.reasonCode)
+    }
+
+    @Test
+    fun `home result card does not cover details button and details remains clickable`() {
+        val total = 3L * 1024 * 1024 * 1024
+        val beforeSnap = DeviceSnapshot(
+            capturedAtMillis = 1_000L,
+            memoryAvailableBytes = 1_600L * 1024 * 1024,
+            memoryTotalBytes = total,
+            memoryLowThresholdBytes = 240L * 1024 * 1024,
+            isLowMemoryFlag = false,
+            isLowRamDevice = false,
+            storageAvailableBytes = 8L * 1024 * 1024 * 1024,
+            storageTotalBytes = 16L * 1024 * 1024 * 1024,
+            allocatableCacheBytes = null,
+            ownCacheBytes = 0L,
+            capabilityMode = CapabilityMode.STANDARD_TV,
+            canLaunchAllCacheClear = false,
+            canLaunchStorageSettings = true,
+        )
+        val afterSnap = beforeSnap.copy(memoryAvailableBytes = 1_580L * 1024 * 1024)
+        var detailsClicked = false
+
+        composeRule.setContent {
+            TvRescueTheme(reduceMotion = true) {
+                HomeScreen(
+                    uiState = RescueUiState(
+                        snapshot = afterSnap,
+                        quickCleanBeforeSnapshot = beforeSnap,
+                        quickCleanCandidateCount = 6,
+                        quickCleanStoppedCount = 2,
+                        quickCleanAlreadyStoppedCount = 1,
+                        quickCleanSkippedCount = 3,
+                        quickCleanSkippedDetails = listOf(
+                            "App A - confirm_dialog_not_found",
+                            "App B - force_stop_not_found",
+                            "App C - app_timeout",
+                        ),
+                        result = RescueResult(
+                            outcomeType = RescueOutcomeType.RECOVERED,
+                            completedActions = listOf("com.a", "com.b"),
+                            skippedActions = listOf("com.c", "com.d", "com.e"),
+                            ownCacheBeforeBytes = 0L,
+                            ownCacheDeletedBytes = 0L,
+                            ownCacheFailures = 0,
+                            delta = RescueDelta(beforeSnap, afterSnap, null, 2_000L),
+                            processesSignaledCount = 2,
+                            settledAtMillis = 2_000L,
+                        ),
+                    ),
+                    onCleanNow = {},
+                    onOpenDetails = { detailsClicked = true },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        val cleanBounds = composeRule.onNodeWithTag("home_clean_now_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val detailsBounds = composeRule.onNodeWithTag("home_details_button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val resultBounds = composeRule.onNodeWithTag("home_result_card").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+
+        assertFalse("Result card must not overlap Clean now button", resultBounds.overlaps(cleanBounds))
+        assertFalse("Result card must not overlap Details button", resultBounds.overlaps(detailsBounds))
+        assertTrue("Details button should be above result card", detailsBounds.bottom <= resultBounds.top)
+
+        composeRule.onNodeWithTag("home_details_button").performTouchInput { click() }
+        composeRule.waitForIdle()
+        assertTrue("Details button must remain clickable while result card is displayed", detailsClicked)
+    }
 }
+
+
+

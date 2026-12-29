@@ -114,6 +114,8 @@ class AndroidDeviceTelemetryAdapter(
                 limitations += DeviceLimitation("MemoryInfo", e.message ?: "Restricted by OS")
             } catch (e: UnsupportedOperationException) {
                 limitations += DeviceLimitation("MemoryInfo", e.message ?: "Unsupported on TV")
+            } catch (t: Throwable) {
+                limitations += DeviceLimitation("MemoryInfo", t.javaClass.simpleName)
             }
         } else {
             limitations += DeviceLimitation("ActivityManager", "Service unavailable")
@@ -129,6 +131,8 @@ class AndroidDeviceTelemetryAdapter(
             limitations += DeviceLimitation("StorageStatFs", e.message ?: "Storage metric restricted")
         } catch (e: IllegalArgumentException) {
             limitations += DeviceLimitation("StorageStatFs", e.message ?: "Storage path unavailable")
+        } catch (t: Throwable) {
+            limitations += DeviceLimitation("StorageStatFs", t.javaClass.simpleName)
         }
 
         var allocatableCache: Long? = null
@@ -249,6 +253,8 @@ class AndroidDeviceTelemetryAdapter(
         val runningImportanceMap = queryRunningProcessImportanceMap()
         val runningPssMap = queryRunningProcessPssBytesMap()
         val homeLauncherPkg = resolveDefaultHomePackage(pm)
+        val homeLauncherPackages = resolveHomeLauncherPackages(pm)
+        val resolvedSettingsPackages = resolveSettingsPackages(pm)
         val enabledImes = queryEnabledImePackages()
         val storageStatsManager = if (hasUsageStats && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching { context.getSystemService(Context.STORAGE_STATS_SERVICE) as? StorageStatsManager }.getOrNull()
@@ -265,29 +271,75 @@ class AndroidDeviceTelemetryAdapter(
             addAll(queryActivitiesCompat(pm, launcherIntent))
         }
 
-        val uniqueInfos = resolveInfos.distinctBy { it.activityInfo?.packageName }
-            .filter { info ->
-                val pkg = info.activityInfo?.packageName
-                pkg != null && pkg != context.packageName && pkg != homeLauncherPkg
+        val launcherLabels = linkedMapOf<String, String>()
+        for (info in resolveInfos) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg == context.packageName || pkg == homeLauncherPkg) continue
+            if (!launcherLabels.containsKey(pkg)) {
+                val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("").trim()
+                if (label.isNotEmpty()) {
+                    launcherLabels[pkg] = label
+                } else {
+                    launcherLabels[pkg] = pkg
+                }
             }
+        }
+
+        // Include every package with a LEANBACK_LAUNCHER or LAUNCHER activity (regardless of FLAG_SYSTEM),
+        // every package with a live running process, and visible user-installed apps.
+        val candidatePackages = linkedSetOf<String>()
+        candidatePackages.addAll(launcherLabels.keys)
+        for (runningPkg in runningImportanceMap.keys) {
+            if (runningPkg != context.packageName && runningPkg != homeLauncherPkg) {
+                candidatePackages.add(runningPkg)
+            }
+        }
+        val installedApps = runCatching { getInstalledApplicationsCompat(pm) }.getOrDefault(emptyList())
+        for (appInfo in installedApps) {
+            val pkg = appInfo.packageName ?: continue
+            if (pkg == context.packageName || pkg == homeLauncherPkg) continue
+            val isUserInstalled = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0
+            if (isUserInstalled) {
+                candidatePackages.add(pkg)
+            }
+        }
 
         var scannedCount = 0
         var activeCount = 0
         val recentUsageThresholdMs = now - 2 * 3_600_000L
 
-        for (info in uniqueInfos) {
-            val pkg = info.activityInfo?.packageName ?: continue
+        for (pkg in candidatePackages) {
             try {
                 val appInfo = getApplicationInfoCompat(pm, pkg)
                 val pkgInfo = getPackageInfoCompat(pm, pkg)
-                val label = info.loadLabel(pm).toString().ifBlank { pkg }
+                val label = launcherLabels[pkg]?.takeIf { it.isNotBlank() }
+                    ?: runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkg).ifBlank { pkg }
                 val isSystemFlag = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                 val isUpdatedSystem = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                val isPersistentSystem = isSystemFlag && (appInfo.flags and ApplicationInfo.FLAG_PERSISTENT) != 0
                 val isStopped = (appInfo.flags and ApplicationInfo.FLAG_STOPPED) != 0
+                val hasLauncherEntry = pkg in launcherLabels
                 val category = classifyCategory(pkg, appInfo)
-                val isCoreSettingsUtility = pkg in CORE_OS_SETTINGS_PACKAGES ||
-                    (isSystemFlag && !isUpdatedSystem && category == AppCategory.UTILITY)
-                val effectiveIsSystem = isSystemFlag && !isUpdatedSystem && category == AppCategory.UTILITY
+                val protection = ProtectedAppsPolicy.evaluate(
+                    packageName = pkg,
+                    selfPackageName = context.packageName,
+                    defaultLauncherPackage = homeLauncherPkg,
+                    enabledImePackages = enabledImes,
+                    userProtectedPackages = userProtectedPackages,
+                    homeLauncherPackages = homeLauncherPackages,
+                    resolvedSettingsPackages = resolvedSettingsPackages,
+                    isSystemCritical = isPersistentSystem,
+                )
+                // Only treat immutable Settings/SystemUI packages as forced-inactive core utilities.
+                // Do NOT downgrade preinstalled TV launcher apps (YouTube, Netflix, Prime, Chrome, etc.)
+                // to FORCE_STOPPED merely because FLAG_SYSTEM is set or category == UTILITY.
+                val isCoreSettingsUtility = protection.isImmutableCore && (
+                    pkg in CORE_OS_SETTINGS_PACKAGES ||
+                        pkg in resolvedSettingsPackages ||
+                        protection.reasonCode == "protected_settings" ||
+                        protection.reasonCode == "protected_system_ui"
+                    )
+                val effectiveIsSystem = isSystemFlag && !isUpdatedSystem
 
                 val usageSignal = usageSignals[pkg]
                 val lastUsed = maxOf(
@@ -312,7 +364,7 @@ class AndroidDeviceTelemetryAdapter(
                     activityStatus == AppActivityStatus.USAGE_ACTIVE ||
                     activityStatus == AppActivityStatus.USAGE_RECENT
 
-                val isNotForceStopped = !isCoreSettingsUtility && !effectiveIsSystem && !isStopped
+                val isNotForceStopped = !isCoreSettingsUtility && !isStopped
 
                 var perAppCacheBytes: Long? = null
                 var perAppDataBytes: Long? = null
@@ -327,13 +379,6 @@ class AndroidDeviceTelemetryAdapter(
                 val supportsDetails = systemActionBridge.canResolveAppDetails(pkg)
                 val apkFootprint = measureApkFootprintBytes(appInfo)
                 val pssBytes = runningPssMap[pkg]
-                val protection = ProtectedAppsPolicy.evaluate(
-                    packageName = pkg,
-                    selfPackageName = context.packageName,
-                    defaultLauncherPackage = homeLauncherPkg,
-                    enabledImePackages = enabledImes,
-                    userProtectedPackages = userProtectedPackages,
-                )
 
                 scannedCount++
                 if (isLikelyActive) activeCount++
@@ -358,6 +403,8 @@ class AndroidDeviceTelemetryAdapter(
                     isProtected = protection.isProtected,
                     isImmutableCore = protection.isImmutableCore,
                     protectedReasonRes = protection.reasonRes,
+                    hasLauncherEntry = hasLauncherEntry,
+                    protectedReasonCode = protection.reasonCode,
                 )
                 discoveredPackages[pkg] = candidate
 
@@ -367,7 +414,7 @@ class AndroidDeviceTelemetryAdapter(
                         currentPackage = pkg,
                         scannedCount = scannedCount,
                         activeCount = activeCount,
-                        totalDiscovered = uniqueInfos.size,
+                        totalDiscovered = candidatePackages.size,
                     )
                 )
             } catch (_: PackageManager.NameNotFoundException) {
@@ -539,6 +586,8 @@ class AndroidDeviceTelemetryAdapter(
     ): List<BloatwareCandidate> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val homeLauncherPkg = resolveDefaultHomePackage(pm)
+        val homeLauncherPackages = resolveHomeLauncherPackages(pm)
+        val resolvedSettingsPackages = resolveSettingsPackages(pm)
         val enabledImes = queryEnabledImePackages()
         val backupMap = backupEntities.associateBy { it.packageName }
         val result = linkedMapOf<String, BloatwareCandidate>()
@@ -555,11 +604,15 @@ class AndroidDeviceTelemetryAdapter(
         for (pkg in resolvedPkgs) {
             val appInfo = runCatching { getApplicationInfoCompat(pm, pkg) }.getOrNull() ?: continue
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val isPersistentSystem = isSystem && (appInfo.flags and ApplicationInfo.FLAG_PERSISTENT) != 0
             val protection = ProtectedAppsPolicy.evaluate(
                 packageName = pkg,
                 selfPackageName = context.packageName,
                 defaultLauncherPackage = homeLauncherPkg,
                 enabledImePackages = enabledImes,
+                homeLauncherPackages = homeLauncherPackages,
+                resolvedSettingsPackages = resolvedSettingsPackages,
+                isSystemCritical = isPersistentSystem,
             )
             val catalog = OemBloatwareCatalog.lookup(pkg, protection.isImmutableCore)
             if (catalog == null && !isSystem) continue
@@ -611,13 +664,38 @@ class AndroidDeviceTelemetryAdapter(
         }
     }
 
+    fun isSettingsProcessRunning(resolvedSettingsPackage: String? = null): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        return try {
+            val running = am.runningAppProcesses.orEmpty()
+            running.any { proc ->
+                if (proc.importance >= ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE) return@any false
+                val processPkg = proc.processName?.substringBefore(':')
+                val matchesProcessName = isSettingsPackageName(processPkg, resolvedSettingsPackage)
+                val matchesPkgList = proc.pkgList?.any { isSettingsPackageName(it, resolvedSettingsPackage) } == true
+                matchesProcessName || matchesPkgList
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isSettingsPackageName(pkg: String?, resolvedSettingsPackage: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        if (!resolvedSettingsPackage.isNullOrBlank() && pkg.equals(resolvedSettingsPackage, ignoreCase = true)) {
+            return true
+        }
+        return pkg in CORE_OS_SETTINGS_PACKAGES && pkg != "com.android.systemui" ||
+            pkg.endsWith(".settings", ignoreCase = true)
+    }
+
     private fun queryRunningProcessImportanceMap(): Map<String, Int> {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return emptyMap()
         return try {
             val running = am.runningAppProcesses.orEmpty()
             val pkgs = mutableMapOf<String, Int>()
             for (proc in running) {
-                if (proc.importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED) continue
+                if (proc.importance >= ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE) continue
                 proc.pkgList?.forEach { pkg ->
                     if (pkg != context.packageName) {
                         val prev = pkgs[pkg]
@@ -694,7 +772,7 @@ class AndroidDeviceTelemetryAdapter(
     }
 
     @Suppress("DEPRECATION")
-    private fun resolveDefaultHomePackage(pm: PackageManager): String? {
+    internal fun resolveDefaultHomePackage(pm: PackageManager = context.packageManager): String? {
         return try {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -706,6 +784,40 @@ class AndroidDeviceTelemetryAdapter(
         } catch (_: Throwable) {
             null
         }
+    }
+
+    internal fun resolveHomeLauncherPackages(pm: PackageManager = context.packageManager): Set<String> {
+        val result = linkedSetOf<String>()
+        resolveDefaultHomePackage(pm)?.let { result.add(it) }
+        runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            queryActivitiesCompat(pm, homeIntent).mapNotNullTo(result) { it.activityInfo?.packageName }
+        }
+        return result
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun resolveSettingsPackages(pm: PackageManager = context.packageManager): Set<String> {
+        val result = linkedSetOf<String>()
+        val intents = listOf(
+            Intent(android.provider.Settings.ACTION_SETTINGS),
+            Intent(
+                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:${context.packageName}"),
+            ),
+        )
+        for (intent in intents) {
+            runCatching {
+                val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0))
+                } else {
+                    pm.resolveActivity(intent, 0)
+                }
+                resolved?.activityInfo?.packageName?.takeIf { it.isNotBlank() }?.let { result.add(it) }
+                queryActivitiesCompat(pm, intent).mapNotNullTo(result) { it.activityInfo?.packageName }
+            }
+        }
+        return result
     }
 
     private companion object {
@@ -780,6 +892,14 @@ class AndroidDeviceTelemetryAdapter(
             pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
         } else {
             pm.queryIntentActivities(intent, 0)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledApplicationsCompat(pm: PackageManager): List<ApplicationInfo> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+        } else {
+            pm.getInstalledApplications(0)
         }
 
     @Suppress("DEPRECATION")

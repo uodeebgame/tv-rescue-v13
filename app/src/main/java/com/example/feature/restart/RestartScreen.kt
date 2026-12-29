@@ -76,9 +76,11 @@ fun RestartScreen(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (uiState.feedbackMessageRes != null) {
+            if (uiState.feedbackMessageRes != null || uiState.feedbackText != null) {
                 TvFeedbackBanner(
+                    message = uiState.feedbackText,
                     messageRes = uiState.feedbackMessageRes,
+                    isError = uiState.feedbackIsError,
                     onDismiss = onDismissFeedback,
                 )
             }

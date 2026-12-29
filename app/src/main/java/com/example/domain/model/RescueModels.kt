@@ -232,6 +232,8 @@ data class AppCandidate(
     val isProtected: Boolean = false,
     val isImmutableCore: Boolean = false,
     @StringRes val protectedReasonRes: Int? = null,
+    val hasLauncherEntry: Boolean = false,
+    val protectedReasonCode: String? = null,
 )
 
 data class RescueStepState(
@@ -406,6 +408,18 @@ data class RescueUiState(
     val lastActionFailurePackage: String? = null,
     val lastActionFailureLabel: String? = null,
     val lastActionFailureNote: String? = null,
+    val quickCleanBeforeSnapshot: DeviceSnapshot? = null,
+    val quickCleanCurrentApp: String? = null,
+    val quickCleanRemainingCount: Int = 0,
+    val quickCleanTotalCount: Int = 0,
+    val quickCleanCandidateCount: Int = 0,
+    val quickCleanStoppedCount: Int = 0,
+    val quickCleanAlreadyStoppedCount: Int = 0,
+    val quickCleanSkippedCount: Int = 0,
+    val quickCleanSkippedDetails: List<String> = emptyList(),
+    val quickCleanAppDiagnostics: List<QuickCleanAppDiagnostic> = emptyList(),
+    val quickCleanExcludedDiagnostics: List<QuickCleanAppDiagnostic> = emptyList(),
+    val quickCleanA11yPromptActive: Boolean = false,
 ) {
     val activeUserAppsCount: Int
         get() = candidateApps.count { it.isLikelyActive }
@@ -421,3 +435,17 @@ data class RescueUiState(
             else -> RescueCoreState.IDLE
         }
 }
+
+enum class QuickCleanAppOutcomeStatus {
+    STOPPED,
+    ALREADY_STOPPED,
+    SKIPPED,
+    EXCLUDED,
+}
+
+data class QuickCleanAppDiagnostic(
+    val packageName: String,
+    val label: String,
+    val status: QuickCleanAppOutcomeStatus,
+    val reasonCode: String,
+)

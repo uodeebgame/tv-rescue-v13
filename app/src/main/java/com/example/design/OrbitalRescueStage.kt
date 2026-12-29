@@ -387,13 +387,15 @@ private fun IdleRescueCenterCore(
             focusedGlow = Glow(elevationColor = TvRescueColors.brassHighlight.copy(alpha = 0.65f), elevation = 24.dp),
         ),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
         ) {
+            Column(
+                modifier = Modifier.width(diameter * 0.66f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
             Image(
                 painter = painterResource(id = R.drawable.img_tv_rescue_logo_trans),
                 contentDescription = stringResource(R.string.rescue_my_tv),
@@ -421,6 +423,7 @@ private fun IdleRescueCenterCore(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            }
         }
     }
 }
@@ -453,6 +456,7 @@ private fun ActiveCenterProcessCore(
             }
         }
         Column(
+            modifier = Modifier.width(diameter * 0.66f),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
@@ -515,6 +519,7 @@ private fun SystemConfirmationCenterCore(
         contentAlignment = Alignment.Center,
     ) {
         Column(
+            modifier = Modifier.width(diameter * 0.66f),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
@@ -610,13 +615,15 @@ private fun CompleteResultCenterCore(
             focusedGlow = Glow(elevationColor = TvRescueColors.brass.copy(alpha = 0.50f), elevation = 20.dp),
         ),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(PaddingValues(12.dp)),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
         ) {
+            Column(
+                modifier = Modifier.width(diameter * 0.66f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -674,6 +681,7 @@ private fun CompleteResultCenterCore(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            }
         }
     }
 }
@@ -690,25 +698,30 @@ private fun UnavailableCenterCore(
         modifier = modifier.size(diameter),
         accentColor = TvRescueColors.muted,
     ) {
-        Column(
+        Box(
             modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Info,
-                contentDescription = stringResource(R.string.not_available_on_tv),
-                tint = TvRescueColors.muted,
-                modifier = Modifier.size(26.dp),
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = stringResource(R.string.not_available_on_tv),
-                style = MaterialTheme.typography.titleMedium,
-                color = TvRescueColors.text,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-            )
+            Column(
+                modifier = Modifier.width(diameter * 0.66f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = stringResource(R.string.not_available_on_tv),
+                    tint = TvRescueColors.muted,
+                    modifier = Modifier.size(26.dp),
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.not_available_on_tv),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TvRescueColors.text,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                )
+            }
         }
     }
 }

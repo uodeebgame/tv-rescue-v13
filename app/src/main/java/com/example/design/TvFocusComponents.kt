@@ -170,6 +170,7 @@ fun TvHeader(
     onRefreshTelemetry: (() -> Unit)? = null,
     onBackClick: (() -> Unit)? = null,
     backTitle: String? = null,
+    showMenu: Boolean = false,
 ) {
     var showHeaderMenu by remember { mutableStateOf(false) }
     val firstMenuFocusRequester = remember { FocusRequester() }
@@ -225,8 +226,9 @@ fun TvHeader(
             )
         }
 
-        Box {
-            TvIconActionButton(
+        if (showMenu) {
+            Box {
+                TvIconActionButton(
                 icon = if (showHeaderMenu) Icons.Rounded.Close else Icons.Rounded.Menu,
                 contentDescription = stringResource(R.string.nav_menu),
                 onClick = { showHeaderMenu = !showHeaderMenu },
@@ -277,6 +279,7 @@ fun TvHeader(
                         )
                     }
                 }
+            }
             }
         }
     }
@@ -447,7 +450,7 @@ fun TvFeedbackBanner(
                 text = resolvedText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = TvRescueColors.text,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("feedback_banner_text"),
             )
@@ -654,10 +657,10 @@ fun TvIconActionButton(
         ),
         border = ClickableSurfaceDefaults.border(
             border = Border(BorderStroke(1.2.dp, TvRescueColors.line)),
-            focusedBorder = Border(BorderStroke(3.dp, TvRescueColors.brassHighlight)),
+            focusedBorder = Border(BorderStroke(3.5.dp, TvRescueColors.text)),
         ),
         glow = ClickableSurfaceDefaults.glow(
-            focusedGlow = Glow(elevationColor = TvRescueColors.brassHighlight.copy(alpha = 0.55f), elevation = 16.dp),
+            focusedGlow = Glow(elevationColor = TvRescueColors.brassHighlight.copy(alpha = 0.65f), elevation = 18.dp),
         ),
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
@@ -770,16 +773,16 @@ fun TvPrimaryActionButton(
             pressedScale = if (reduceMotion) 1f else 0.98f,
         ),
         border = ButtonDefaults.border(
-            border = Border(BorderStroke(1.dp, TvRescueColors.brassHighlight.copy(alpha = 0.45f))),
+            border = Border(BorderStroke(1.dp, TvRescueColors.brassHighlight.copy(alpha = 0.5f))),
             focusedBorder = Border(
-                border = BorderStroke(3.dp, TvRescueColors.text),
-                inset = 2.dp,
+                border = BorderStroke(3.5.dp, TvRescueColors.text),
+                inset = 1.dp,
             ),
         ),
         glow = ButtonDefaults.glow(
             focusedGlow = Glow(
-                elevationColor = TvRescueColors.brass.copy(alpha = 0.45f),
-                elevation = 16.dp,
+                elevationColor = TvRescueColors.brassHighlight.copy(alpha = 0.65f),
+                elevation = 20.dp,
             ),
         ),
     ) {
@@ -852,12 +855,12 @@ fun TvSecondaryActionButton(
                     color = if (selected) accentColor.copy(alpha = 0.85f) else TvRescueColors.line,
                 )
             ),
-            focusedBorder = Border(BorderStroke(3.dp, accentColor.takeIf { it != TvRescueColors.muted } ?: TvRescueColors.brassHighlight)),
+            focusedBorder = Border(BorderStroke(3.5.dp, TvRescueColors.text)),
         ),
         glow = ButtonDefaults.glow(
             focusedGlow = Glow(
-                elevationColor = (accentColor.takeIf { it != TvRescueColors.muted } ?: TvRescueColors.brassHighlight).copy(alpha = 0.45f),
-                elevation = 14.dp,
+                elevationColor = (accentColor.takeIf { it != TvRescueColors.muted } ?: TvRescueColors.brassHighlight).copy(alpha = 0.58f),
+                elevation = 16.dp,
             ),
         ),
     ) {
@@ -988,12 +991,12 @@ fun TvFocusableCard(
                     color = if (selected) accentColor.copy(alpha = 0.75f) else TvRescueColors.line,
                 )
             ),
-            focusedBorder = Border(BorderStroke(3.dp, TvRescueColors.brassHighlight)),
+            focusedBorder = Border(BorderStroke(3.5.dp, TvRescueColors.brassHighlight)),
         ),
         glow = ClickableSurfaceDefaults.glow(
             focusedGlow = Glow(
-                elevationColor = TvRescueColors.brass.copy(alpha = 0.35f),
-                elevation = 12.dp,
+                elevationColor = TvRescueColors.brassHighlight.copy(alpha = 0.52f),
+                elevation = 16.dp,
             ),
         ),
     ) {

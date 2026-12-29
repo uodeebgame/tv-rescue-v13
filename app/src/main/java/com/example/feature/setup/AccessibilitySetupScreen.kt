@@ -63,10 +63,11 @@ fun AccessibilitySetupScreen(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (uiState.feedbackMessageRes != null) {
+        if (uiState.feedbackMessageRes != null || uiState.feedbackText != null) {
             TvFeedbackBanner(
+                message = uiState.feedbackText,
                 messageRes = uiState.feedbackMessageRes,
                 isError = uiState.feedbackIsError,
                 onDismiss = onDismissFeedback,
@@ -77,7 +78,7 @@ fun AccessibilitySetupScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 820.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -98,7 +99,7 @@ fun AccessibilitySetupScreen(
                     Column {
                         Text(
                             text = stringResource(R.string.a11y_setup_title),
-                            style = MaterialTheme.typography.headlineMedium,
+                            style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = TvRescueColors.text,
                         )
@@ -124,32 +125,32 @@ fun AccessibilitySetupScreen(
                 } else {
                     TvRescueColors.brass.copy(alpha = 0.4f)
                 },
-                contentPadding = PaddingValues(18.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = stringResource(R.string.a11y_setup_step_1),
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = TvRescueColors.text,
                     )
                     Text(
                         text = stringResource(R.string.a11y_setup_step_2),
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = TvRescueColors.text,
                     )
                     Text(
                         text = stringResource(R.string.a11y_setup_step_3),
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = TvRescueColors.text,
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
 
                     Text(
                         text = stringResource(
                             if (isEnabled) R.string.a11y_setup_status_ready else R.string.a11y_setup_status_retry
                         ),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = if (isEnabled) TvRescueColors.healthyMint else TvRescueColors.attentionAmber,
                     )
